@@ -53,4 +53,22 @@ class CarTargetPolicyTest {
         assertFalse(CarTargetPolicy.acceptsAcl(bmw, diplay, null, true, true))
         assertFalse(CarTargetPolicy.acceptsAcl(null, headset, null, false, false))
     }
+
+    @Test fun automaticModePrioritizesKnownPairedCarsAndSkipsPersonalAccessories() {
+        val audi = "54:64:DE:EC:4A:D8"
+        val airpods = "AA:BB:CC:DD:EE:99"
+        val names = mapOf(audi to "Audi_MMI_3317", airpods to "Peng's AirPods", diplay to "DiPlay")
+        val result = CarTargetPolicy.outgoingCandidates(
+            explicitTarget = null,
+            aclHint = null,
+            bonded = listOf(airpods, diplay, audi),
+            knownCars = setOf(audi),
+            isLikelyNonCar = { CarTargetPolicy.isLikelyPersonalAccessory(names[it]) },
+            hasIap2 = { it == airpods || it == diplay },
+        )
+        assertEquals(listOf(audi, diplay), result)
+        assertTrue(CarTargetPolicy.isLikelyPersonalAccessory("Peng's AirPods"))
+        assertTrue(CarTargetPolicy.isLikelyPersonalAccessory("vivo TWS 4"))
+        assertFalse(CarTargetPolicy.isLikelyPersonalAccessory("Audi_MMI_3317"))
+    }
 }

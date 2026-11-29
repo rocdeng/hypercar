@@ -2460,9 +2460,12 @@ object HyperCarRepo {
             val controlServiceName = io.github.hypercar.net.ControlServiceName.forProfile(
                 p.protocolProfileId, io.github.hypercar.bluetooth.LocalDeviceName.snapshot())
             val advertiser = CarPlayCtrlAdvertiser(context, { deviceMac }, ::log, onDiagnostic = { event, port ->
-                if (event == CarPlayCtrlAdvertiser.Event.INVITED && invited.compareAndSet(false, true)) {
-                    caffProbe.cancel()
-                    if (caffProbe.attempted) log("BT-CAFF#$diagnosticId: ctrl invitation received")
+                if (event == CarPlayCtrlAdvertiser.Event.INVITED) {
+                    if (invited.compareAndSet(false, true)) {
+                        caffProbe.cancel()
+                        if (caffProbe.attempted) log("BT-CAFF#$diagnosticId: ctrl invitation received")
+                    }
+                    activeEndpointInbox.get()?.takeIf { it.first == diagnosticId }?.second?.wakeUp()
                 }
                 connectionDiagnostics.mark(diagnosticId, when (event) {
                     CarPlayCtrlAdvertiser.Event.REGISTERED -> ConnectionDiagnostics.Stage.CTRL_REGISTERED
@@ -5319,6 +5322,7 @@ object HyperCarRepo {
             val probedSsid = HashSet<String>()
             // 网段主动扫描也只在「当前 SSID 就是车机热点」且还没扫过时做一次
             val localScanned = HashSet<String>()
+            if (advertiser.lastInvitation != null) endpoints.wakeUp()
             while (usable == null) {
                 if (coordinator.isListening) connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.BLUETOOTH_LISTENING)
                 if (coordinator.isSessionActive) connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.IAP2_STARTED)

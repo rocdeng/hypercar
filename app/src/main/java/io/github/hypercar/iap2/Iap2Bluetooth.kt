@@ -986,8 +986,22 @@ class Iap2Bluetooth(
                 emptyList()
             }
         val byAddress = bonded.associateBy { it.address }
+        val knownCars = io.github.hypercar.settings.SettingsStore.pairedCars
+            .map { it.substringBefore('|') }
+            .toSet()
         val addresses = io.github.hypercar.bluetooth.CarTargetPolicy.outgoingCandidates(
-            target, preferred, byAddress.keys.toList(),
+            explicitTarget = target,
+            aclHint = preferred,
+            bonded = byAddress.keys.toList(),
+            knownCars = knownCars,
+            isLikelyNonCar = { address ->
+                val device = byAddress.getValue(address)
+                val excluded = io.github.hypercar.bluetooth.CarTargetPolicy.isLikelyPersonalAccessory(safeName(device))
+                if (excluded && skippedNoService.add(address)) {
+                    log("BT-C: 跳过个人音频/穿戴外设「${safeName(device) ?: address}」（不占出站循环）")
+                }
+                excluded
+            },
         ) { address ->
             val device = byAddress.getValue(address)
             val found = awaitIap2Service(device)

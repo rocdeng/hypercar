@@ -330,36 +330,38 @@ impl CarLifeHub {
             let mut selection=protocol_selection::Selection::new(config.dialect);
             let mut config=config;
             let mut throttle=DialLogThrottle::new();
-            let mut startup_refusals = 0;
+            let mut first_refusal_at: Option<tokio::time::Instant> = None;
             let mut first_round_pending = true;
             let mut can_reopen_display = true;
             loop {
                 config.dialect=selection.current();
                 // Own all seven sockets together. A failed/closed CMD invalidates the whole round.
                 let mut sockets=Vec::new();
+                let mut cmd_refused = false;
                 for (index, port) in ports.into_iter().enumerate() {
                     if (automatic || config.dialect.is_system_plain()) && index > 0 { break; }
                     let Some(result) = stop.dial(&md_host, port).await else { return; };
                     match result {
                         Ok(socket) => {
-                            if sockets.is_empty() { startup_refusals = 0; }
+                            if sockets.is_empty() { first_refusal_at = None; }
                             sockets.push(socket);
                         }
                         Err(error) => {
                             if sockets.is_empty() && error.kind() == std::io::ErrorKind::ConnectionRefused {
+                                cmd_refused = true;
                                 selection.command_listener_unavailable();
                             }
                             if first_round_pending && sockets.is_empty() &&
                                 error.kind() == std::io::ErrorKind::ConnectionRefused {
-                                startup_refusals += 1;
-                                if startup_refusals == 8 {
-                                    startup_refusals = 0;
+                                let started = first_refusal_at.get_or_insert_with(tokio::time::Instant::now);
+                                if started.elapsed() >= STARTUP_REOPEN_WAIT {
+                                    first_refusal_at = None;
                                     // The Android attempt gate submits at most one startup retry.
                                     // Keep checking until the AirPlay listener is available.
                                     if !stop.is_retired() { reopen_source(true); }
                                 }
                             } else {
-                                startup_refusals = 0;
+                                first_refusal_at = None;
                             }
                             if throttle.ready() {
                                 emit_log(&format!("CARWITH-HS: waiting for all seven channels; port={port} error={error}"));
@@ -370,7 +372,8 @@ impl CarLifeHub {
                 }
                 if sockets.len()!=if automatic || config.dialect.is_system_plain() { 1 } else { ports.len() } {
                     drop(sockets);
-                    tokio::select! { biased; _=stop.cancelled()=>return, _=tokio::time::sleep(selection.reconnect_delay())=>{} }
+                    let delay = dial_retry_delay(cmd_refused, selection.reconnect_delay());
+                    tokio::select! { biased; _=stop.cancelled()=>return, _=tokio::time::sleep(delay)=>{} }
                     continue;
                 }
                 if stop.is_retired() { return; }
@@ -665,6 +668,17 @@ pub(crate) async fn wait_for_canvas_reopen(events: &mpsc::UnboundedSender<CarLif
             cleared.notified().await;
             tokio::time::sleep(Duration::from_secs(4)).await;
         } => true,
+    }
+}
+
+const CMD_REFUSED_POLL_DELAY: Duration = Duration::from_millis(250);
+const STARTUP_REOPEN_WAIT: Duration = Duration::from_secs(7);
+
+fn dial_retry_delay(cmd_refused: bool, selection_delay: Duration) -> Duration {
+    if cmd_refused && selection_delay <= Duration::from_secs(1) {
+        selection_delay.min(CMD_REFUSED_POLL_DELAY)
+    } else {
+        selection_delay
     }
 }
 
@@ -1488,5 +1502,12 @@ mod media_tts_downlink_tests {
         assert!(matches!(event,Some(CarLifeEvent::AudioStop{tts:t}) if t==tts),"STOP cannot affect another stream: {event:?}");
         assert!(rx.try_recv().is_err(),"headers must not become extra audio events");
         worker.abort();let _=worker.await;
+    }
+
+    #[test]
+    fn cmd_refused_uses_fast_poll_without_overriding_protocol_backoff() {
+        assert_eq!(dial_retry_delay(true, Duration::from_secs(1)), Duration::from_millis(250));
+        assert_eq!(dial_retry_delay(false, Duration::from_secs(1)), Duration::from_secs(1));
+        assert_eq!(dial_retry_delay(true, Duration::from_secs(15)), Duration::from_secs(15));
     }
 }

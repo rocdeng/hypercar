@@ -312,6 +312,11 @@ internal object CarHotspotReconnect {
             next?.endpoint
         }
 
+        /** Wake a waiting receive() immediately when an out-of-band signal (e.g. ctrl invitation) arrives. */
+        fun wakeUp() {
+            wake.trySend(Unit)
+        }
+
         suspend fun receive(timeoutMillis: Long): CarPlayEndpoint? {
             poll()?.let { return it }
             // A timeout can race the wakeup, but only poll removes the actual endpoint.
