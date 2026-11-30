@@ -69,8 +69,10 @@ impl MainAudioGrant {
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Route {Mix,Independent,Drop}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NavigationOutput { Pending, Mixed, Independent }
 #[derive(Default)]
-struct Pending { epoch:u64,format:Option<(u32,u8)>,samples:VecDeque<i16>,remain:crate::audio_resample::PcmToStereo,ended:bool,failed:Option<Route> }
+struct Pending { epoch:u64,format:Option<(u32,u8)>,samples:VecDeque<i16>,remain:crate::audio_resample::PcmToStereo,ended:bool,failed:Option<Route>,installed_navigation:Option<crate::modes::NavigationAudioLease> }
 #[derive(Default)]
 pub struct Input {
     lanes:[Mutex<Pending>;2],supported:AtomicU8,media_epoch:AtomicU64,wake:Notify,user_intent:Mutex<Option<std::time::Instant>>,
@@ -114,6 +116,27 @@ impl Input {
     }
     pub fn stop(&self,kind:Kind) {self.lanes[index(kind)].lock().ended=true;self.wake.notify_waiters();}
     pub fn independent(&self,kind:Kind)->bool {self.route(kind,&self.lanes[index(kind)].lock())==Route::Independent}
+    #[cfg(test)]
+    fn navigation_output(&self, capture_split: Option<bool>, independent_output: bool, modes: &crate::modes::Modes) -> NavigationOutput {
+        self.with_navigation_output(capture_split, independent_output, modes, |output| output)
+    }
+    pub(crate) fn with_navigation_output<T>(&self, capture_split: Option<bool>, independent_output: bool,
+        modes: &crate::modes::Modes, use_output: impl FnOnce(NavigationOutput) -> T) -> T {
+        if capture_split == Some(false) || !independent_output { return use_output(NavigationOutput::Mixed); }
+        let pending = self.lanes[index(Kind::Navigation)].lock();
+        use_output(match pending.failed {
+            Some(Route::Mix) => NavigationOutput::Mixed,
+            Some(Route::Drop) => NavigationOutput::Pending,
+            _ if !pending.ended && pending.installed_navigation.as_ref().is_some_and(|lease| lease.valid(modes)) => NavigationOutput::Independent,
+            _ => NavigationOutput::Pending,
+        })
+    }
+    fn set_navigation_output_installed(&self, kind: Kind, epoch: u64, lease: Option<crate::modes::NavigationAudioLease>) {
+        if kind == Kind::Navigation {
+            let mut pending = self.lanes[index(kind)].lock();
+            if pending.epoch == epoch { pending.installed_navigation = lease; }
+        }
+    }
     fn route(&self,kind:Kind,pending:&Pending)->Route {
         if let Some(route)=pending.failed {return route;}
         if self.supported.load(Ordering::Acquire)&(1<<index(kind))!=0 {Route::Independent}else{Route::Mix}
@@ -357,7 +380,8 @@ impl Controller {
                 });
                 let result = match pause {
                     Ok(()) if !stop.requested.load(Ordering::Acquire) =>
-                        crate::call_audio::run(&session, rate, local, prepared, grant, stop.wait(), &mut call_id, &call_allocated, &mut announced, &mut outcome).await,
+                        crate::call_audio::run(&session, rate, local, prepared, grant, stop.wait(), &mut call_id, &call_allocated,
+                            &mut announced, &mut outcome, (offers.token(), attempt)).await,
                     result => {
                         // Let the phone endpoint close before we report the stop or wait for media cleanup.
                         drop(local);
@@ -408,7 +432,7 @@ impl Controller {
                     drop(transition);
                 }
                 offers.complete(attempt, if result.is_err() { outcome } else { OfferResult::Withdrawn });
-                crate::emit_log(&format!("CALL-AUDIO: telephony cleanup complete offer={attempt}"));
+                crate::emit_log(&format!("CALL-AUDIO: telephony cleanup complete token={} offer={attempt}", offers.token()));
             }
         }));
     }
@@ -479,12 +503,14 @@ impl Controller {
     pub(crate) fn media_stream_type(&self) -> Option<i64> {
         self.session.media_codec.lock().map(AudioCodec::stream_type)
     }
+    pub(crate) const SHUTDOWN_BUDGET_MS: u64 = 4_000;
+
     pub async fn shutdown(&mut self)->Vec<i64> {
         self.stop.requested.store(true,Ordering::Release);self.stop.wake.notify_waiters();
         // Both lanes clean up concurrently. Keep control alive until cleanup or its
         // bounded budget, then include unfinished stream types in final TEARDOWN.
         let wait=async {for task in &mut self.tasks {let _=task.await;}};
-        if tokio::time::timeout(Duration::from_secs(4),wait).await.is_err() {
+        if tokio::time::timeout(Duration::from_millis(Self::SHUTDOWN_BUDGET_MS),wait).await.is_err() {
             for task in &self.tasks {task.abort();}
             crate::emit_log("AUX-AUDIO: cleanup budget exceeded; final session teardown includes pending streams");
         }
@@ -1323,6 +1349,7 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                     Lease::Navigation(grant) if idle && !stale => Some(grant.clone()),
                     _ => None,
                 };
+                input.set_navigation_output_installed(kind, handled, None);
                 finish(kind,active.take().unwrap(),&session,&commands,&allocated,&mut cleanup,false).await;
                 if stale && epoch==handled {input.fail(kind,epoch,Route::Drop);}
                 else if let Some(grant) = idle_navigation { fallback_after_cleanup = Some((epoch, grant)); }
@@ -1340,7 +1367,12 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
             let prior_handled = std::mem::replace(&mut handled, epoch);
             match start(kind,&session,&input,&commands,&allocated,&mut cleanup,transition).await {
                 Ok(output)=>{
+                    let navigation = match &output.lease {
+                        Lease::Navigation(grant) => Some(grant.lease.clone()),
+                        Lease::Speech(_) => None,
+                    };
                     active=Some(output);tick.reset();sync.reset();last_data=tokio::time::Instant::now();
+                    input.set_navigation_output_installed(kind, epoch, navigation);
                     crate::emit_log(&format!("AUX-AUDIO: {:?} independent type={} OPUS {}Hz mono SPF{} ready; receiver audibility unconfirmed",kind,kind.stream_type(),kind.rate(),kind.spf()));
                 }
                 Err(error)=>{
@@ -1371,6 +1403,7 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                 if let Err(error)=a.output.send_pcm(&frame).await {
                     crate::emit_log(&format!("AUX-AUDIO: {:?} send failed: {error}",kind));
                     input.fail(kind,handled,Route::Drop);
+                    input.set_navigation_output_installed(kind, handled, None);
                     finish(kind,active.take().unwrap(),&session,&commands,&allocated,&mut cleanup,false).await;
                     continue;
                 }
@@ -1382,7 +1415,10 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
             last_log=tokio::time::Instant::now();
         }
     }
-    if let Some(current)=active {finish(kind,current,&session,&commands,&allocated,&mut cleanup,true).await;}
+    if let Some(current)=active {
+        input.set_navigation_output_installed(kind, handled, None);
+        finish(kind,current,&session,&commands,&allocated,&mut cleanup,true).await;
+    }
     if cleanup.pending() {cleanup.run(kind,&session,&commands,&allocated,true).await;}
 }
 
@@ -1401,6 +1437,35 @@ mod tests {
         Value::dict(vec![("type",Value::int(100)),("audioType",Value::str("speechRecognition")),("audioOutputFormats",Value::int(1<<29))]),
         Value::dict(vec![("type",Value::int(101)),("audioType",Value::str("default")),("audioOutputFormats",Value::int(1<<30))]),
     ]))])}
+    #[test]
+    fn actual_capture_and_output_fallback_override_the_advertised_split() {
+        let input = Input::default();
+        let mut modes = crate::modes::Modes::initial();
+        input.configure(&capabilities(), &[Kind::Navigation]);
+        assert_eq!(input.navigation_output(Some(false), true, &modes), NavigationOutput::Mixed);
+        assert_eq!(input.navigation_output(None, true, &modes), NavigationOutput::Pending);
+        assert_eq!(input.navigation_output(Some(true), false, &modes), NavigationOutput::Mixed);
+        assert_eq!(input.navigation_output(Some(true), true, &modes), NavigationOutput::Pending);
+        input.init(Kind::Navigation, 48000, 2);
+        assert_eq!(input.navigation_output(None, true, &modes), NavigationOutput::Pending);
+        let epoch = input.lanes[index(Kind::Navigation)].lock().epoch;
+        let old_lease = modes.navigation_audio().unwrap();
+        input.set_navigation_output_installed(Kind::Navigation, epoch, Some(old_lease.clone()));
+        assert_eq!(input.navigation_output(None, true, &modes), NavigationOutput::Independent);
+        for native in [true, false] {
+            assert!(modes.change(&Value::dict(vec![("appStates", Value::array(vec![Value::dict(vec![
+                ("appStateID", Value::int(3)), ("state", Value::Bool(native)),
+            ])]))])));
+            assert_eq!(input.navigation_output(None, true, &modes), NavigationOutput::Pending);
+        }
+        input.set_navigation_output_installed(Kind::Navigation, epoch, modes.navigation_audio());
+        assert_eq!(input.navigation_output(None, true, &modes), NavigationOutput::Independent);
+        input.fail(Kind::Navigation, epoch, Route::Mix);
+        assert_eq!(input.navigation_output(Some(true), true, &modes), NavigationOutput::Mixed);
+        input.init(Kind::Navigation, 48000, 2);
+        input.set_navigation_output_installed(Kind::Navigation, epoch, Some(old_lease));
+        assert_eq!(input.navigation_output(None, true, &modes), NavigationOutput::Pending);
+    }
     #[test]
     fn independent_input_is_bounded_and_stop_keeps_only_its_tail() {
         let input=Input::default();input.configure(&capabilities(), &[Kind::Speech,Kind::Navigation]);

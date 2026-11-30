@@ -9,6 +9,7 @@ import android.util.AtomicFile
 import io.github.hypercar.iap2.CarPlayEndpoint
 import io.github.hypercar.net.CarWifiJoinPolicy
 import io.github.hypercar.net.CarWifiRequestIdentity
+import io.github.hypercar.net.CtrlInvitation
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -21,6 +22,8 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Cached access to the local-only hotspot. This never represents AirPlay activation. */
@@ -34,7 +37,21 @@ internal object CarHotspotReconnect {
         if (edge == null || !savedAutojoin) 0L
         else (SYSTEM_AUTOJOIN_GRACE_MILLIS - (now - edge.observedAt)).coerceIn(0, SYSTEM_AUTOJOIN_GRACE_MILLIS)
 
+    fun <N : Any> keepsAcknowledgedInvite(invite: CtrlInvitation<N>, network: N, receiver: String?, ssid: String?,
+        report: CarPlayEndpoint, credentials: CarWifiRequestIdentity?): Boolean {
+        val hotspot = report.bluetoothHotspot ?: return false
+        return invite.isOn(network) && hotspot.peer.equals(receiver, true) &&
+            invite.verifiedReceiver?.equals(hotspot.peer, true) != false && hotspot.ssid == ssid &&
+            report.ssid == ssid && report.passphrase != null &&
+            credentials?.matchesRequest(report.ssid, report.passphrase, report.wifiSecurityType) != false
+    }
+
     class Credentials(val ssid: String, val passphrase: String, val securityType: Int? = null) {
+        internal fun matchesLiveReport(receiver: String, endpoint: CarPlayEndpoint): Boolean =
+            endpoint.bluetoothHotspot?.peer.equals(receiver, ignoreCase = true) &&
+                CarWifiRequestIdentity(ssid, passphrase, securityType)
+                    .matchesRequest(endpoint.ssid, endpoint.passphrase, endpoint.wifiSecurityType)
+
         internal fun encode(): ByteArray = ByteArrayOutputStream().apply {
             DataOutputStream(this).use {
                 it.writeUTF(ssid)
@@ -82,9 +99,12 @@ internal object CarHotspotReconnect {
             return !profileDrop
         }
 
+        @Synchronized fun currentReceiver(): String? = current?.receiver
+
         @Synchronized fun candidate(target: String?, now: Long): Edge? {
             val edge = current ?: return null
-            if (claimed || !edge.receiver.equals(target, ignoreCase = true) || now - edge.observedAt !in 0..30_000L) return null
+            if (claimed || !edge.receiver.equals(target, ignoreCase = true) ||
+                now - edge.observedAt !in 0..30_000L) return null
             return edge
         }
 
@@ -112,9 +132,12 @@ internal object CarHotspotReconnect {
 
         private var manualClaimed = false
 
-        fun candidate(receiver: String, now: Long): Trigger? {
-            if (autoAcl != null) return autoAcl.candidate(receiver, now)?.let { Trigger(receiver, it) }
-            if (manualClaimed) return null
+        fun candidate(receiver: String?, now: Long): Trigger? {
+            if (autoAcl != null) {
+                val target = receiver ?: autoAcl.currentReceiver()
+                return autoAcl.candidate(target, now)?.let { Trigger(it.receiver, it) }
+            }
+            if (receiver == null || manualClaimed) return null
             manualClaimed = true
             return Trigger(receiver, null)
         }
@@ -134,6 +157,7 @@ internal object CarHotspotReconnect {
         private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000 },
         private val isRetired: (CarPlayEndpoint) -> Boolean = { false },
         private val hasProposedCredentials: ((CarPlayEndpoint) -> Boolean)? = null,
+        private val onFreshCredentialsEnqueued: (CarPlayEndpoint) -> Unit = {},
         private val hasFreshCredentials: (CarPlayEndpoint) -> Boolean,
     ) {
         private class Arrival(val endpoint: CarPlayEndpoint, val enqueuedAt: Long, val freshAtEnqueue: Boolean)
@@ -187,6 +211,7 @@ internal object CarHotspotReconnect {
         private val pending = ArrayDeque<Arrival>()
         private val wake = Channel<Unit>(Channel.CONFLATED)
         private var latestReceivedCredentials: CarPlayEndpoint? = null
+        private var latestCtrlCredentials: CarPlayEndpoint? = null
         private var wifiRecovery: WifiRecovery? = null
         private var closed = false
 
@@ -243,6 +268,7 @@ internal object CarHotspotReconnect {
                         // A timely selection already started recovery. Hold the first
                         // still-current successor until that older join has settled.
                         if (recovery.deferred.none { canQueue(it.endpoint) } && endpoint.sourceGeneration?.canPublish != false) {
+                            noteFreshCtrlCredentials(endpoint)
                             recovery.defer(withoutVerifiedRoute(endpoint), enqueuedAt, onDeferredAccept ?: { onAccept() },
                                 onDeferredPublish)
                         }
@@ -253,6 +279,7 @@ internal object CarHotspotReconnect {
                         // An unknown lost password cannot be distinguished from a rollback.
                         // For a known loss, hold newer reports without publishing or committing them.
                         if (recovery.lost != null && !endpoint.addressOnlyAirplayReport && endpoint.sourceGeneration?.canPublish != false) {
+                            if ((hasProposedCredentials ?: hasFreshCredentials)(endpoint)) noteFreshCtrlCredentials(endpoint)
                             recovery.defer(withoutVerifiedRoute(endpoint), enqueuedAt, onDeferredAccept ?: { onAccept() },
                                 onDeferredPublish)
                         }
@@ -283,21 +310,34 @@ internal object CarHotspotReconnect {
 
         fun classifyHintTransition(previous: CarPlayEndpoint?, next: CarPlayEndpoint): HintTransition = synchronized(lock) {
             val ssidChanged = previous?.ssid != null && next.ssid != null && previous.ssid != next.ssid
-            val passwordChanged = previous?.passphrase != null && next.passphrase != null && previous.passphrase != next.passphrase
             // Routing history must survive retirement of the source, while the
             // retired credentials and endpoints must not participate in merging.
             val retiredAddresses = if (ssidChanged) {
                 val old = checkNotNull(previous)
                 (old.ipAddresses + listOfNotNull(old.gateway)).mapTo(mutableSetOf()) { it.substringBefore('%') }
             } else emptySet()
-            HintTransition(previous?.takeIf { !closed && canQueue(it) }, retiredAddresses, ssidChanged || passwordChanged)
+            HintTransition(previous?.takeIf { !closed && canQueue(it) }, retiredAddresses,
+                previous?.changesHotspotCredentials(next) == true)
         }
 
         private fun enqueue(endpoint: CarPlayEndpoint, enqueuedAt: Long) {
             val fresh = eligibleCredentials(endpoint)
+            if (fresh) noteFreshCtrlCredentials(endpoint)
             pending.addLast(Arrival(endpoint, enqueuedAt, fresh))
             if (fresh) latestReceivedCredentials = endpoint
             wake.trySend(Unit)
+        }
+
+        private fun noteFreshCtrlCredentials(endpoint: CarPlayEndpoint) {
+            latestCtrlCredentials = endpoint
+            onFreshCredentialsEnqueued(endpoint)
+        }
+
+        fun ctrlRevisionFor(endpoint: CarPlayEndpoint, revision: () -> Long): Long? = synchronized(lock) {
+            val latest = latestCtrlCredentials?.takeIf { it.sourceIsCurrent }
+            if (closed || !endpoint.sourceIsCurrent || latest != null &&
+                (!latest.matchesHotspotRequest(endpoint) || latest.bluetoothHotspot != endpoint.bluetoothHotspot)) null
+            else revision()
         }
 
         fun poll(): CarPlayEndpoint? = synchronized(lock) {
@@ -317,10 +357,16 @@ internal object CarHotspotReconnect {
             wake.trySend(Unit)
         }
 
-        suspend fun receive(timeoutMillis: Long): CarPlayEndpoint? {
+        suspend fun receive(timeoutMillis: Long, networkChanges: ReceiveChannel<Unit>? = null): CarPlayEndpoint? {
             poll()?.let { return it }
             // A timeout can race the wakeup, but only poll removes the actual endpoint.
-            withTimeoutOrNull(timeoutMillis) { wake.receiveCatching() }
+            withTimeoutOrNull(timeoutMillis) {
+                if (networkChanges == null) wake.receiveCatching()
+                else select<Unit> {
+                    wake.onReceiveCatching { }
+                    networkChanges.onReceiveCatching { }
+                }
+            }
             return poll()
         }
 
@@ -343,9 +389,16 @@ internal object CarHotspotReconnect {
             newestPendingCredentials()?.let { !matchesApplied(it) } == true
         }
 
-        fun shouldRetryJoin(endpoint: CarPlayEndpoint): Boolean =
+        fun joinChannelChanged(endpoint: CarPlayEndpoint): Boolean {
+            val latest = newestCredentials(endpoint)
+            return endpoint.bluetoothHotspot == latest.bluetoothHotspot && endpoint.matchesHotspotRequest(latest) &&
+                latest.wifiChannel?.let { it > 0 && it != endpoint.wifiChannel } == true
+        }
+
+        fun shouldRetryJoin(endpoint: CarPlayEndpoint, checkJoinChannel: Boolean = false): Boolean =
             !endpoint.sourceIsCurrent ||
-                credentialsChanged { endpoint.matchesHotspotRequest(it) }
+                credentialsChanged { endpoint.matchesHotspotRequest(it) } ||
+                checkJoinChannel && joinChannelChanged(endpoint)
 
         fun beginWifiRecovery(lost: CarWifiRequestIdentity?, deadlineMillis: Long) = synchronized(lock) {
             if (!closed && wifiRecovery?.deadlineMillis != deadlineMillis) wifiRecovery = WifiRecovery(lost, deadlineMillis)
@@ -471,6 +524,7 @@ internal object CarHotspotReconnect {
             wake.close()
             pending.clear()
             latestReceivedCredentials = null
+            latestCtrlCredentials = null
             wifiRecovery = null
         }
     }
@@ -483,6 +537,7 @@ internal object CarHotspotReconnect {
         private val state = AtomicReference(State<R, N>())
 
         val cachedRequest: R? get() = state.get().takeIf { it.network != null }?.request
+        val boundReceiver: String? get() = state.get().takeIf { it.network != null }?.receiver
         val provisionalNetwork: N? get() = state.get().takeIf { it.provisional }?.network
 
         fun discoveryToken(): Any? = state.get().takeUnless { it.request != null && (it.network == null || it.provisional) }
@@ -534,6 +589,14 @@ internal object CarHotspotReconnect {
     fun canRemember(
         passphrase: String?, freshHotspot: Boolean, ownedRequest: Boolean, localOnly: Boolean, desktop: Boolean,
     ): Boolean = !passphrase.isNullOrEmpty() && freshHotspot && ownedRequest && localOnly && !desktop
+
+    fun cacheSsidMatchesReceiver(ssid: String, receiver: String, knownNetworks: Set<String>): Boolean {
+        val receiverKey = PairingEvidence.receiverKey(receiver) ?: return false
+        return knownNetworks.none { row ->
+            row.substringBeforeLast('|', "") == ssid &&
+                PairingEvidence.receiverKey(row.substringAfterLast('|', ""))?.let { it != receiverKey } == true
+        }
+    }
 
     fun canUseEndpoint(hasCache: Boolean, carNetworkReady: Boolean, freshCredentials: Boolean): Boolean =
         !hasCache || carNetworkReady || freshCredentials

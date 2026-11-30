@@ -56,6 +56,8 @@ object SpikeShell {
     private val wifiProbeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     @OptIn(ExperimentalCoroutinesApi::class)
     private val callAudioProbeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val hfpIdentityProbeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private data class CallDiagnosticBinding(val binder: IBinder, val delivery: CallAudioDiagnosticDelivery)
     private val callDiagnosticBindingLock = Any()
     private var callDiagnosticBinding: CallDiagnosticBinding? = null
@@ -89,6 +91,15 @@ object SpikeShell {
     internal fun pollCallAudioIdentity(verify: Boolean, log: (String) -> Unit): CallAudioBridgeIdentity? {
         val bound = (if (verify) requestOutputJournal() else service) ?: return null
         return pollCallAudioIdentity(bound, verify, log)
+    }
+
+    internal fun probeHfpCallIdentity(stillOnHfp: () -> Boolean, log: (String) -> Unit): Deferred<String?>? {
+        val bound = currentBinding()?.service ?: return null
+        return hfpIdentityProbeScope.async {
+            if (service !== bound || !stillOnHfp()) return@async null
+            val call = runCatching { pollCallAudioIdentity(bound, verify = true, log) }.getOrNull()
+            call?.retryKey?.takeIf { service === bound && stillOnHfp() }
+        }
     }
 
     private fun pollCallAudioIdentity(bound: ISpikeShell, verify: Boolean, log: (String) -> Unit): CallAudioBridgeIdentity? {
@@ -176,10 +187,33 @@ object SpikeShell {
 
     internal fun captureInstrumentMap(id: Int, w: Int, h: Int, maxW: Int, maxH: Int): android.graphics.Bitmap? {
         val shell = service ?: return null
+        return readMapPixels(maxW, maxH) { memory ->
+            shell.captureInstrumentMap(displayOwner, id, w, h, maxW, maxH, memory)
+        }
+    }
+
+    internal fun observeCarWithMap(expected: IBinder): Array<String>? {
+        val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return null
+        return runCatching { bound.observeCarWithMap() }.getOrNull()
+            .takeIf { userServiceBinder === expected }
+    }
+
+    internal fun captureCarWithMap(expected: IBinder, identity: Array<String>, maxW: Int, maxH: Int): android.graphics.Bitmap? {
+        val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return null
+        val image = readMapPixels(maxW, maxH) { memory ->
+            bound.captureCarWithMap(processHost, identity, maxW, maxH, memory)
+        } ?: return null
+        if (userServiceBinder === expected) return image
+        image.recycle()
+        return null
+    }
+
+    private inline fun readMapPixels(maxW: Int, maxH: Int,
+        capture: (android.os.SharedMemory) -> IntArray?): android.graphics.Bitmap? {
         if (maxW !in 1..960 || maxH !in 1..540) return null
         return runCatching {
             android.os.SharedMemory.create("hypercar-instrument-map", maxW * maxH * 4).use { memory ->
-                val size = shell.captureInstrumentMap(displayOwner, id, w, h, maxW, maxH, memory) ?: return null
+                val size = capture(memory) ?: return null
                 if (size.size != 2 || size[0] !in 1..maxW || size[1] !in 1..maxH) return null
                 val buffer = memory.mapReadOnly()
                 try {

@@ -1209,7 +1209,7 @@ fn dispatch_navigation(kind:u32, payload:&[u8], state:&Shared, events:&mpsc::Unb
     let update=super::navigation::decode(payload);
     if trace {
         if let Some(n)=&update {emit_log(&format!("CARWITH-NAV: decoded action={} turn={:?} distance={:?}m roadBytes={} (road/icon omitted)",n.action,n.turn,n.distance,n.road.len()));}
-        else {emit_log("CARWITH-NAV: invalid navigation payload; clear old guidance");}
+        else {emit_log("CARWITH-NAV: invalid navigation payload; guidance sample unavailable");}
     }
     let _=events.send(CarLifeEvent::Navigation(update));
 }
@@ -1279,7 +1279,7 @@ mod tests {
             (0x30001, 14), (0x30002, 20), (0x30003, 21), (0x30004, 22),
             (0x30005, 23), (0x30006, 24), (0x30007, 7), (0x30008, 6),
         ] {
-            assert_eq!(crate::voice_key::action(key), None);
+            assert_eq!(crate::voice_key::event(key), None);
             crate::engine::route_display_key(None, key, |k| local_keys.push(k));
             assert_eq!(local_keys.pop(), Some(key));
             crate::engine::route_display_key(Some(&hub), key, |k| local_keys.push(k));
