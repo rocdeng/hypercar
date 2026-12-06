@@ -4,13 +4,16 @@ import io.github.hypercar.headunit.HeadUnitProfile
 import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.net.CarNetworkReuse
 import io.github.hypercar.settings.CarWithDisplay
+import io.github.hypercar.settings.PairedReceiver
 import io.github.hypercar.settings.SettingsStore
 
 /** Entry lifecycle uses the attempt snapshot; wire protocol is negotiated separately in Rust. */
 internal object CarLifeSourcePolicy {
     fun isGateway(source: String) = source == "carwith" || source == "system_carlife"
-    fun allowsLinkTrip(source: String, protocolProfileId: String) =
-        source == "carwith" || source == "system_carlife" && protocolProfileId == "bmw_id85"
+    fun allowsInstrumentMap(source: String, provider: CarWithSourceProvider?) =
+        source == "carwith" && provider == CarWithSourceProvider.Xiaomi
+
+    fun allowsLinkTrip(source: String) = isGateway(source)
     fun canPrepareBmwInbound(source: String, profile: HeadUnitProfile, peer: String?): Boolean =
         if (isGateway(source)) profile.id == HeadUnitProfiles.BMW_ID85.id && mac(peer) != null
         else profile.protocolProfileId.startsWith("bmw_")
@@ -18,8 +21,7 @@ internal object CarLifeSourcePolicy {
     fun allowsCallAudio(source: String, systemCallAudio: Boolean) =
         source == "carwith" || source == "system_carlife" && systemCallAudio
 
-    fun allowsBmwSelfCallAudio(source: String, profile: HeadUnitProfile, enabled: Boolean) =
-        enabled && source == "car_ui" && profile.id == HeadUnitProfiles.BMW_ID85.id
+    fun allowsSelfCallAudio(source: String, enabled: Boolean) = enabled && source == "car_ui"
 
     fun shouldReopen(source: String, startup: Boolean) =
         source == "carwith" || source == "system_carlife" && startup
@@ -45,7 +47,7 @@ internal object CarLifeSourcePolicy {
         val selected=mac(target)
         val address=mac(receiver) ?: selected ?: return null
         val remembered=paired.firstOrNull { mac(it.substringBefore('|')) == address }
-            ?.substringAfter('|')?.substringBeforeLast('|')?.takeIf { it.isNotBlank() }
+            ?.let(PairedReceiver::fromRecord)?.protocolName?.takeIf { it.isNotBlank() }
         val name=targetName?.takeIf { selected == address && it.isNotBlank() } ?: remembered ?: address
         return HuIdentity(address,name.trim().take(128))
     }

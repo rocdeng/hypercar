@@ -14,6 +14,10 @@ internal class Iap2StatusSubscriptions(
     private val onWifiCallWritten: (Iap2CallState) -> Unit = {},
     private val toyotaWildlander: Boolean = false,
     private val confirmedToyotaRoute: Boolean = false,
+    bluetoothReceiver: String? = null,
+    bluetoothProfiles: (Long) -> Iap2BluetoothProfiles? = { null },
+    requireConfirmedBluetoothProfiles: Boolean = false,
+    private val phoneLists: Iap2PhoneListSubscription = Iap2PhoneListSubscription(),
 ) {
     private class CallReply(val frame: Iap2Csm.Frame, val sample: Iap2CallSample.Known,
         val report: Iap2CallReport, val previouslySent: Map<String?, Iap2CallReport>, val initial: Boolean)
@@ -24,13 +28,14 @@ internal class Iap2StatusSubscriptions(
     private var authenticated = false
     private val pending = linkedMapOf<Int, List<Iap2Csm.Frame>>()
     private var callStatusRequested = false
+    private var callSubscriptionGeneration = 0L
     private var requestedCallFields = emptySet<Int>()
     private val sentCalls = linkedMapOf<String?, Iap2CallReport>()
     private var callRequestedAt = 0L
     @Volatile private var callReplyInFlight: CallReply? = null
     private var firstCallSampleDeadline: Long? = null
-    private var bluetoothUpdateSupported = false
-    private var bluetoothUpdateGeneration = 0L
+    private val bluetoothUpdates = Iap2BluetoothConnectionUpdates(bluetoothReceiver, bluetoothProfiles, requireConfirmedBluetoothProfiles)
+    val bluetoothProfileSamplingGeneration get() = bluetoothUpdates.samplingGeneration
     private var powerFields = emptySet<Int>()
     private var powerRequest: Set<Int>? = null
     private var powerGeneration = 0L
@@ -52,11 +57,12 @@ internal class Iap2StatusSubscriptions(
     }
     fun restartLink() {
         pending.clear()
-        declareBluetoothUpdateSupport(false)
+        bluetoothUpdates.identify(false, emptyMap())
         clearCallSubscription()
         clearPowerSubscription()
         sourcePower = emptyMap()
         clearCommunicationsSubscription()
+        phoneLists.stop()
     }
     private var separatePowerUpdates = false
     private var mgu = false
@@ -96,27 +102,16 @@ internal class Iap2StatusSubscriptions(
         }
     }
 
-    fun declareBluetoothUpdateSupport(supported: Boolean) {
-        if (bluetoothUpdateSupported == supported) return
-        bluetoothUpdateSupported = supported
-        stopBluetoothUpdates()
+    fun declareBluetoothUpdateSupport(supported: Boolean, components: Map<Int, String>) {
+        bluetoothUpdates.identify(supported, components)
     }
-
-    private fun stopBluetoothUpdates() {
-        bluetoothUpdateGeneration++
-        pending.remove(Iap2MessageIds.START_BLUETOOTH_CONNECTION_UPDATES)
-    }
-
-    private fun bluetoothComponents(body: ByteArray): List<Iap2Csm.Param>? =
-        Iap2Csm.parseParams(body).takeIf { fields ->
-            fields.size <= 32 && fields.size * 6 == body.size && fields.all { it.id == 0 && it.value.size == 2 }
-        }
 
     fun handle(frame: Iap2Csm.Frame): Boolean {
+        val bluetoothStart = Iap2MessageIds.START_BLUETOOTH_CONNECTION_UPDATES
         val stop = when (frame.messageId) {
             Iap2MessageIds.STOP_BLUETOOTH_CONNECTION_UPDATES -> {
                 if (!wifi) return false
-                if (bluetoothComponents(frame.body) != null) stopBluetoothUpdates()
+                if (bluetoothUpdates.stop(frame.body)) pending.remove(bluetoothStart)
                 return true
             }
             0x4c02 -> if (frame.body.isEmpty()) 0x4c00 else return true
@@ -130,7 +125,11 @@ internal class Iap2StatusSubscriptions(
                 clearCommunicationsSubscription()
                 0x4157
             }
-            0x4172 -> 0x4170
+            0x4172 -> {
+                if (frame.body.isNotEmpty()) return true
+                phoneLists.stop()
+                0x4170
+            }
             0xae02 -> {
                 if (frame.body.isNotEmpty()) return true
                 clearPowerSubscription()
@@ -144,13 +143,8 @@ internal class Iap2StatusSubscriptions(
         val replies = when (frame.messageId) {
             Iap2MessageIds.START_BLUETOOTH_CONNECTION_UPDATES -> {
                 if (!wifi) return false
-                if (!bluetoothUpdateSupported) return true
-                val fields = bluetoothComponents(frame.body)?.takeIf { it.isNotEmpty() } ?: return true
-                val previous = pending[frame.messageId].orEmpty()
-                (previous + fields.distinct().map {
-                    Iap2Csm.Frame(Iap2MessageIds.BLUETOOTH_CONNECTION_UPDATE,
-                        Iap2Csm.param(0, it.value) + Iap2Csm.param(1, byteArrayOf()))
-                }).distinctBy { it.body.asList() }.take(32)
+                if (!bluetoothUpdates.start(frame.body)) return true
+                emptyList()
             }
             0x4c00 -> {
                 if (frame.body.isNotEmpty()) {
@@ -184,6 +178,8 @@ internal class Iap2StatusSubscriptions(
                 if (wifi) {
                     clearCallSubscription()
                     callRequestedAt = clock()
+                } else {
+                    callSubscriptionGeneration++
                 }
                 callStatusRequested = fields.isEmpty() || fields.any { it.id == 2 }
                 requestedCallFields = if (detailedCalls) fields.map { it.id }.toSet() else emptySet()
@@ -203,18 +199,11 @@ internal class Iap2StatusSubscriptions(
                 emptyList()
             }
             0x4170 -> {
-                val fields = Iap2Csm.parseParams(frame.body)
-                if (fields.sumOf { it.value.size + 4 } != frame.body.size) {
+                if (!phoneLists.start(frame.body)) {
                     if (diagnostics++ < 64) log("IAP2-LIST: malformed 0x4170 ignored")
                     return true
                 }
-                // Successful box firmware 0x61824..0x61868 uses presence of request
-                // fields 1/6 to emit u8 fields 0/5. It never fabricates counters 2/7.
-                val requested = fields.map { it.id }.toSet()
-                val body = (if (1 in requested) Iap2Csm.u8(0,0) else byteArrayOf()) +
-                    (if (6 in requested) Iap2Csm.u8(5,0) else byteArrayOf())
-                if (diagnostics++ < 64) log("IAP2-LIST: 0x4170 fields=${requested.take(32)} -> 0x4171 fields=${Iap2Csm.parseParams(body).map { it.id }} body_bytes=${body.size}; box-compatible, no list records")
-                listOf(Iap2Csm.Frame(0x4171, body)) // Box also returns an empty frame if neither field was requested.
+                emptyList()
             }
             0xae00 -> {
                 val fields = Iap2Csm.parseParams(frame.body)
@@ -255,6 +244,7 @@ internal class Iap2StatusSubscriptions(
     }
     fun drain(nowMillis: Long = clock(), bluetoothReady: Boolean = true): List<Iap2Csm.Frame> {
         if (!authenticated) return emptyList()
+        val bluetoothStart = Iap2MessageIds.START_BLUETOOTH_CONNECTION_UPDATES
         val callStart = Iap2MessageIds.START_CALL_STATE_UPDATES
         val sample = if (callStatusRequested) callState() else Iap2CallSample.Unavailable
         val known = (sample as? Iap2CallSample.Known)?.takeIf {
@@ -282,6 +272,9 @@ internal class Iap2StatusSubscriptions(
         }
         val initialCommunicationsReply = 0x4157 in pending
         val initialPowerReply = 0xae00 in pending
+        val listReply = phoneLists.drain(nowMillis)?.also { reply ->
+            if (diagnostics++ < 64) log("IAP2-LIST: 0x4171 fields=${Iap2Csm.parseParams(reply.body).map { it.id }} body_bytes=${reply.body.size}")
+        }
         return buildList {
             for ((id, frames) in pending) {
                 when (id) {
@@ -289,15 +282,18 @@ internal class Iap2StatusSubscriptions(
                     0x4157 -> communicationsRequested?.let {
                         communicationsUpdate(it, nowMillis, initial = true)?.let(::add)
                     }
+                    0x4170 -> listReply?.let(::add)
                     // BMW carplay maps status 0 to unsupported and 1 to explicit user refusal.
                     0xad00 -> add(Iap2Csm.Frame(0xad01, Iap2Csm.u8(0, if (mgu) 0 else 1)))
                     0xae00 -> addAll(powerUpdates(nowMillis, initial = true))
                     0xae03 -> if (!initialPowerReply) addAll(powerReplies(sourcePowerUpdates()))
-                    Iap2MessageIds.START_BLUETOOTH_CONNECTION_UPDATES -> if (bluetoothReady) addAll(frames)
+                    bluetoothStart -> if (bluetoothReady) addAll(bluetoothUpdates.drain())
                     else -> addAll(frames)
                 }
             }
             if (!initialCallReply) callReply?.let(::add)
+            if (0x4170 !in pending) listReply?.let(::add)
+            if (bluetoothReady && bluetoothStart !in pending) addAll(bluetoothUpdates.drain())
             if (!initialPowerReply && mgu && powerFields.isNotEmpty() && nowMillis >= nextPowerSampleAt) {
                 addAll(powerUpdates(nowMillis, initial = false))
             }
@@ -307,13 +303,21 @@ internal class Iap2StatusSubscriptions(
                 nowMillis >= nextCommunicationsSampleAt) {
                 communicationsUpdate(requested, nowMillis, initial = false)?.let(::add)
             }
-            val deferredBluetooth = pending[Iap2MessageIds.START_BLUETOOTH_CONNECTION_UPDATES].takeUnless { bluetoothReady }
+            val deferredBluetooth = bluetoothStart in pending && !bluetoothReady
             pending.clear()
-            if (deferredBluetooth != null) pending[Iap2MessageIds.START_BLUETOOTH_CONNECTION_UPDATES] = deferredBluetooth
+            if (deferredBluetooth) pending[bluetoothStart] = emptyList()
             if (!mgu) communicationsRequested = null
             if (awaitingFirstSample) pending[callStart] = emptyList() else firstCallSampleDeadline = null
         }
     }
+
+    fun rfcommCallWriteGuard(): () -> Boolean {
+        val generation = callSubscriptionGeneration
+        return { callSubscriptionGeneration == generation }
+    }
+
+    fun guardPhoneListReply(frame: Iap2Csm.Frame): Iap2QueuedControl? =
+        if (frame.messageId == 0x4171) phoneLists.guard(frame) else null
 
     fun guardWifiReply(frame: Iap2Csm.Frame): Iap2QueuedControl? = when (frame.messageId) {
         0x4c04 -> if (wifi && toyotaWildlander) {
@@ -367,10 +371,8 @@ internal class Iap2StatusSubscriptions(
             val generation = powerGeneration
             Iap2QueuedControl(frame, canStart = { generation == powerGeneration })
         }
-        Iap2MessageIds.BLUETOOTH_CONNECTION_UPDATE -> {
-            val generation = bluetoothUpdateGeneration
-            Iap2QueuedControl(frame, canStart = { bluetoothUpdateSupported && generation == bluetoothUpdateGeneration })
-        }
+        Iap2MessageIds.BLUETOOTH_CONNECTION_UPDATE -> bluetoothUpdates.guard(frame)
+        0x4171 -> guardPhoneListReply(frame)
         else -> null
     }
 
@@ -492,6 +494,7 @@ internal class Iap2StatusSubscriptions(
         if (detailedCalls) requested else requested - Iap2CommunicationsSource.callFields - 5
 
     private fun clearCallSubscription() {
+        callSubscriptionGeneration++
         callReplyInFlight = null
         callStatusRequested = false
         requestedCallFields = emptySet()

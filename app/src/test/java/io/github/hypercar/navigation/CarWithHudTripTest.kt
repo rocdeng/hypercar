@@ -1,5 +1,6 @@
 package io.github.hypercar.navigation
 
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -21,6 +22,98 @@ class CarWithHudTripTest {
 
     @Test fun liveCarWithRefreshMayFollowTheLinkSampleWithinTheSameRouteWindow() {
         assertEquals(3200L, CarWithHudTrip().enrich(source, 1200, 1000, link, 1100, 1200).remainingDistanceMeters)
+    }
+
+    @Test fun bmwRouteContinuityUsesFreshTotalsAcrossAsynchronousJunctionChanges() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        fun observation(cue: NavigationCue, at: Long, junctionAt: Long? = null) =
+            ClusterRouteObservation(cue, startedAt = 1100, endedAt = null, guidanceAt = at,
+                routeGeneration = 20, sameRoadJunctionChangedAt = junctionAt)
+        car.update(token, source, 1000)
+        assertEquals(3200L, car.snapshot(1100, observation(link, 1100), true)?.remainingDistanceMeters)
+
+        val ahead = link.copy(distanceMeters = 85, remainingDistanceMeters = 3100,
+            currentRoad = "下一路段", estimatedArrivalEpochSeconds = 2_000_010)
+        val first = car.snapshot(2000, observation(ahead, 2000, 2000), true)!!
+        assertEquals(23L, first.distanceMeters)
+        assertEquals(3100L, first.remainingDistanceMeters)
+        assertEquals(2_000_010L, first.estimatedArrivalEpochSeconds)
+        assertEquals(source.currentRoad, first.currentRoad)
+
+        car.update(token, source.copy(maneuver = 1, nextRoad = "新路口", distanceMeters = 51), 2100)
+        val second = car.snapshot(24000, observation(ahead.copy(remainingDistanceMeters = 2800), 24000), true)!!
+        assertEquals(1, second.maneuver)
+        assertEquals(51L, second.distanceMeters)
+        assertEquals(2800L, second.remainingDistanceMeters)
+        assertNull(car.snapshot(32000, observation(ahead.copy(remainingDistanceMeters = 2700), 32000), true)
+            ?.remainingDistanceMeters)
+    }
+
+    @Test fun bmwRouteContinuityRequiresAConfirmedRouteAndRejectsReplacementOrUnreliableTotals() {
+        val advanced = link.copy(maneuver = 1, distanceMeters = 85, remainingDistanceMeters = 3100)
+        for ((sample, binding, now) in listOf(
+            Triple(advanced.copy(routeGeneration = 21), 1100L, 2100L),
+            Triple(advanced, 2000L, 2100L),
+            Triple(advanced.copy(remainingDistanceMeters = 3300), 1100L, 2100L),
+            Triple(advanced.copy(remainingDistanceMeters = 22), 1100L, 2100L),
+            Triple(advanced.copy(state = 0), 1100L, 2100L),
+            Triple(advanced, 1100L, 8000L),
+        )) {
+            val join = CarWithHudTrip()
+            assertEquals(source, join.enrich(source, 1000, 1000, sample, 2000, now, binding, true))
+            assertEquals(3200L, join.enrich(source, 1000, 1000, link, 1100, 1100, 1100, true).remainingDistanceMeters)
+            assertEquals(source, join.enrich(source, 1000, 1000, sample, 2000, now, binding, true))
+            assertEquals(source, join.enrich(source, 1000, 1000, advanced, now + 100, now + 100, 1100, true))
+        }
+    }
+
+    @Test fun stoppedAtJunctionAndStaggeredMovingSamplesCanEstablishTrip() {
+        val join = CarWithHudTrip()
+        val stopped = source.copy(distanceMeters = 0)
+        val near = link.copy(distanceMeters = 7)
+        assertEquals(3200L, join.enrich(stopped, 1000, 1000, near, 1400, 1400).remainingDistanceMeters)
+        assertEquals(3200L, join.enrich(stopped, 1000, 1000, near, 8500, 8500).remainingDistanceMeters)
+        val moving = source.copy(distanceMeters = 516)
+        val advanced = link.copy(distanceMeters = 507)
+        assertEquals(3200L, join.enrich(moving, 9000, 1000, advanced, 9600, 9600).remainingDistanceMeters)
+        assertEquals(3200L, join.enrich(moving, 9000, 1000, advanced, 15200, 15200).remainingDistanceMeters)
+        assertEquals(moving, join.enrich(moving, 9000, 1000, advanced.copy(distanceMeters = 506), 15210, 15210))
+        assertEquals(moving, join.enrich(moving, 16000, 1000, advanced, 16000, 16000))
+        assertEquals(moving, join.enrich(moving, 17000, 1000, advanced.copy(distanceMeters = 450), 18000, 18000))
+        assertEquals(stopped, join.enrich(stopped, 19000, 1000, near.copy(nextRoad = "另一路口"), 19400, 19400))
+    }
+
+    @Test fun aChangedLinkDistanceNeedsFreshCarWithEvidenceAtTheJunction() {
+        val join = CarWithHudTrip()
+        val stopped = source.copy(distanceMeters = 0)
+        val near = link.copy(distanceMeters = 7)
+        assertEquals(3200L, join.enrich(stopped, 1000, 1000, near, 1000, 1000).remainingDistanceMeters)
+        assertEquals(3200L, join.enrich(stopped, 1000, 1000, near, 7000, 7000).remainingDistanceMeters)
+        assertNull(join.enrich(stopped, 1000, 1000, near.copy(distanceMeters = 6), 7100, 7100).remainingDistanceMeters)
+    }
+
+    @Test fun sameRoadLinkJunctionChangeWaitsForNewCarWithGuidance() {
+        val car = CarWithNavigationState()
+        val carToken = car.begin()
+        val amap = AmapLinkNavigationState { 2_000_000 }
+        val linkToken = amap.begin()
+        fun guidance(distance: Int, total: Int) = JSONObject().put("curManeuverID", 3)
+            .put("nextRouteName", "测试路").put("segmentRemainDist", distance)
+            .put("routeRemainDist", total).put("routeRemainTime", 20)
+        car.update(carToken, source.copy(distanceMeters = 0), 1000)
+        amap.accept(linkToken, 4, guidance(0, 60), 1100)
+        assertEquals(60L, car.snapshot(1100, amap.clusterRoute(1100))?.remainingDistanceMeters)
+
+        // Source callbacks can land in the same elapsedRealtime millisecond.
+        car.update(carToken, source.copy(distanceMeters = 0), 1200)
+        assertEquals(60L, car.snapshot(1200, amap.clusterRoute(1200))?.remainingDistanceMeters)
+        amap.accept(linkToken, 4, guidance(9, 50), 1200)
+        assertNull(car.snapshot(1200, amap.clusterRoute(1200))?.remainingDistanceMeters)
+        amap.accept(linkToken, 4, guidance(9, 50), 1300)
+        assertNull(car.snapshot(1300, amap.clusterRoute(1300))?.remainingDistanceMeters)
+        car.update(carToken, source.copy(distanceMeters = 9), 1400)
+        assertEquals(50L, car.snapshot(1400, amap.clusterRoute(1400))?.remainingDistanceMeters)
     }
 
     @Test fun rejectsOldSamplesSimilarRoadsWrongTurnsAndDifferentJunctionDistances() {

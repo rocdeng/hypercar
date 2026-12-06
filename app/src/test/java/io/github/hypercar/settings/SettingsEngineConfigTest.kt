@@ -10,7 +10,37 @@ import org.junit.Test
 import java.lang.reflect.Proxy
 
 class SettingsEngineConfigTest {
-    @Test fun emitsBmwCallAudioOnlyForEnabledSelfRenderedId85() {
+    @Test fun independentNavigationDefaultsOffAndRespectsSavedChoicesForEverySource() {
+        val prefs = SettingsStore::class.java.getDeclaredField("prefs").apply { isAccessible = true }
+        val original = prefs.get(SettingsStore)
+        var enabled: Boolean? = null
+        try {
+            prefs.set(SettingsStore, Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, method, args ->
+                when (method.name) {
+                    "getBoolean" -> if (args[0] == "independent_navigation_audio") enabled ?: args[1] else args[1]
+                    "getInt", "getString", "getStringSet" -> args[1]
+                    else -> error("Unexpected preference call: ${method.name}")
+                }
+            })
+            fun config(gateway: Boolean, system: Boolean) = JSONObject(SettingsStore.engineConfigJson(
+                "127.0.0.1", 7000, "11:22:33:44:55:66", "/identity",
+                headUnitProfile = HeadUnitProfiles.BMW_ID85, carWithSource = gateway, systemCarLifeSource = system,
+            )).getBoolean("independent_navigation_audio")
+
+            for ((gateway, system) in listOf(false to false, true to false, true to true)) {
+                enabled = null
+                assertFalse(config(gateway, system))
+                enabled = true
+                assertTrue(config(gateway, system))
+                enabled = false
+                assertFalse(config(gateway, system))
+            }
+        } finally {
+            prefs.set(SettingsStore, original)
+        }
+    }
+
+    @Test fun emitsCallAudioForEnabledSelfRenderedProjectionOnEveryProfile() {
         val prefs = SettingsStore::class.java.getDeclaredField("prefs").apply { isAccessible = true }
         val original = prefs.get(SettingsStore)
         try {
@@ -26,14 +56,15 @@ class SettingsEngineConfigTest {
                        system: Boolean = false) = JSONObject(SettingsStore.engineConfigJson(
                 "127.0.0.1", 7000, "11:22:33:44:55:66", "/identity",
                 headUnitProfile = profile, carWithSource = gateway, systemCarLifeSource = system,
-                bmwSelfCallAudio = enabled,
-            )).optBoolean("bmw_id85_self_call_audio")
+                selfCallAudio = enabled,
+            )).optBoolean("self_call_audio")
 
-            assertTrue(config(HeadUnitProfiles.BMW_ID85))
-            assertFalse(config(HeadUnitProfiles.BMW_ID85, enabled = false))
-            assertFalse(config(HeadUnitProfiles.BMW_ID85, gateway = true))
-            assertFalse(config(HeadUnitProfiles.BMW_ID85, gateway = true, system = true))
-            assertFalse(config(HeadUnitProfiles.BMW_ID9))
+            for (profile in HeadUnitProfiles.builtin + HeadUnitProfiles.GENERIC.copy(id = "remote_test")) {
+                assertTrue(profile.id, config(profile))
+                assertFalse(profile.id, config(profile, enabled = false))
+                assertFalse(profile.id, config(profile, gateway = true))
+                assertFalse(profile.id, config(profile, gateway = true, system = true))
+            }
         } finally {
             prefs.set(SettingsStore, original)
         }
