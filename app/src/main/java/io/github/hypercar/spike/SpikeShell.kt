@@ -174,6 +174,9 @@ object SpikeShell {
         call("startBluetoothDiscoverable") { it.startBluetoothDiscoverable(owner, token, seconds) }
     fun stopBluetoothDiscoverable(token: String): String =
         call("stopBluetoothDiscoverable") { it.stopBluetoothDiscoverable(token) }
+
+    fun renewBluetoothDiscoverable(token: String): String =
+        call("renewBluetoothDiscoverable") { it.renewBluetoothDiscoverable(token) }
     fun startWifiSelection(owner: IBinder, token: String, ssid: String, bssid: String, uid: Int, protocolFrequency: Int): String =
         call("startWifiSelection") { it.startWifiSelection(owner, token, ssid, bssid, uid, protocolFrequency) }
     fun stopWifiSelection(token: String): String =
@@ -184,6 +187,9 @@ object SpikeShell {
 
     suspend fun isWifiStationJoiningOrConnected(ssid: String): Boolean =
         readWifiState(200L) { it.isWifiStationJoiningOrConnected(ssid) } == true
+
+    suspend fun isWifiSelectionAwaitingChoice(token: String): Boolean =
+        readWifiState(200L) { it.isWifiSelectionAwaitingChoice(token) } == true
 
     private suspend fun readWifiState(waitMs: Long, query: (ISpikeShell) -> Boolean): Boolean? {
         val bound = service ?: return null

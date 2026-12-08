@@ -128,7 +128,8 @@ private enum class SettingsPage(@androidx.annotation.StringRes val title: Int) {
     Display(R.string.phone_display_and_sound),
     Permissions(R.string.phone_permissions_and_background),
     Advanced(R.string.phone_advanced_settings),
-    Appearance(R.string.phone_appearance);
+    Appearance(R.string.phone_appearance),
+    Developer(R.string.phone_developer_menu);
 
     val parent: SettingsPage get() = when (this) {
         ElectricVehicle -> HeadUnitPicker
@@ -150,7 +151,11 @@ fun SettingsScreen(
     val pickerState = rememberSaveableStateHolder()
     var showProjectionApps by rememberSaveable { mutableStateOf(false) }
     val target = remember(SettingsRevision.value) { SettingsStore.projectionTarget }
-    val page = SettingsPage.entries.firstOrNull { it.name == pageName } ?: SettingsPage.Main
+    val developerMode = remember(SettingsRevision.value) { SettingsStore.developerModeEnabled }
+    val developerMenuVisible = remember(SettingsRevision.value) { SettingsStore.developerMenuVisible }
+    val page = SettingsPage.entries.firstOrNull {
+        it.name == pageName && (it != SettingsPage.Developer || developerMenuVisible)
+    } ?: SettingsPage.Main
     fun open(destination: SettingsPage) { pageName = destination.name }
     BackHandler(enabled = page != SettingsPage.Main && page != SettingsPage.HeadUnitPicker) { open(page.parent) }
 
@@ -200,6 +205,10 @@ fun SettingsScreen(
                             SettingsMenuItem(stringResource(R.string.phone_permissions_and_background), stringResource(R.string.phone_permission_settings_summary)) { open(SettingsPage.Permissions) }
                             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
                             SettingsMenuItem(stringResource(R.string.phone_advanced_settings), stringResource(R.string.phone_advanced_settings_summary)) { open(SettingsPage.Advanced) }
+                            if (developerMenuVisible) {
+                                HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+                                SettingsMenuItem(stringResource(R.string.phone_developer_menu)) { open(SettingsPage.Developer) }
+                            }
                         }
                     }
                     SettingsPage.Car -> {
@@ -227,6 +236,20 @@ fun SettingsScreen(
                     SettingsPage.Advanced -> {
                         IdentitySection()
                         ResetPairingSection()
+                        if (developerMode) {
+                            GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
+                                SwitchRow(
+                                    title = stringResource(R.string.phone_show_developer_menu),
+                                    subtitle = stringResource(R.string.phone_show_developer_menu_hint),
+                                    checked = developerMenuVisible,
+                                    onCheckedChange = { SettingsStore.developerMenuVisible = it },
+                                )
+                            }
+                        }
+                    }
+                    SettingsPage.Developer -> GlassPanel(contentPadding = PaddingValues(16.dp)) {
+                        Text(stringResource(R.string.phone_developer_menu_empty), color = TextSecondary,
+                            style = MaterialTheme.typography.bodySmall)
                     }
                     SettingsPage.HeadUnitPicker -> Unit
                 }
@@ -270,7 +293,7 @@ private fun AppearanceSection() {
 }
 
 @Composable
-private fun SettingsMenuItem(title: String, description: String, onClick: () -> Unit) {
+private fun SettingsMenuItem(title: String, description: String? = null, onClick: () -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick).padding(vertical = 16.dp, horizontal = 4.dp),
@@ -278,8 +301,10 @@ private fun SettingsMenuItem(title: String, description: String, onClick: () -> 
     ) {
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Text(title, color = TextPrimary, style = MaterialTheme.typography.titleSmall)
-            Text(description, color = TextSecondary, style = MaterialTheme.typography.bodySmall,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (description != null) {
+                Text(description, color = TextSecondary, style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
         }
         Spacer(Modifier.width(12.dp))
         Text("›", color = ElectricCyan, style = MaterialTheme.typography.titleLarge)
@@ -1035,7 +1060,7 @@ private fun TargetCarBadge(text: String) {
 
 /** 「重置配对身份」确认弹窗：写清会删什么、以及车机端也要删。 */
 @Composable
-private fun ResetPairingDialog(
+internal fun ResetPairingDialog(
     targetName: String? = null,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
@@ -1334,7 +1359,12 @@ private fun FpsSegment(fps: Int, onFpsChanged: (Int) -> Unit) {
 @Composable
 private fun AutoConnectSection(startup: io.github.hypercar.session.StartupReadiness) {
     val context = LocalContext.current
-    var autoConnect by remember(io.github.hypercar.settings.SettingsRevision.value) { mutableStateOf(SettingsStore.autoConnect) }
+    val revision = SettingsRevision.value
+    var autoConnect by remember(revision) { mutableStateOf(SettingsStore.autoConnect) }
+    val profile = remember(revision) { HeadUnitProfiles.selection().profile }
+    val target = SettingsStore.targetCarMac
+    val supportsCompatibility = profile?.offersCompatibilityCaff == true
+    val compatibilityEnabled = supportsCompatibility && SettingsStore.compatibilityCaffEnabled(target)
     GlassPanel(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp)) {
             SwitchRow(
                 title = stringResource(R.string.phone_auto_connect_setting),
@@ -1348,6 +1378,23 @@ private fun AutoConnectSection(startup: io.github.hypercar.session.StartupReadin
                     autoConnect = SettingsStore.autoConnect
                 },
             )
+            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+            SwitchRow(
+                title = stringResource(R.string.phone_compatibility_caff),
+                subtitle = stringResource(if (supportsCompatibility && target == null) R.string.phone_compatibility_caff_choose_car
+                    else R.string.phone_compatibility_caff_hint),
+                checked = compatibilityEnabled,
+                enabled = supportsCompatibility && target != null,
+                onCheckedChange = { enabled ->
+                    if (target != null) {
+                        SettingsStore.setCompatibilityCaffEnabled(target, enabled)
+                        HyperCarRepo.startAutomaticListening(context)
+                    }
+                },
+            )
+            Text(stringResource(R.string.phone_compatibility_caff_scope),
+                color = TextSecondary, style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(bottom = 8.dp))
     }
 }
 

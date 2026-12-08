@@ -30,6 +30,14 @@ const RESOURCE_SNAPSHOT_BUDGET_MS: u64 = 250;
 pub(crate) const MEDIA_SHUTDOWN_BUDGET_MS: u64 = crate::aux_audio::Controller::SHUTDOWN_BUDGET_MS
     + AudioPumpThread::STOP_BUDGET_MS + EngineTasks::SHUTDOWN_BUDGET_MS + RESOURCE_SNAPSHOT_BUDGET_MS;
 
+async fn request_host_ui(control: &crate::rtsp::RtspChannel) -> Result<(), String> {
+    let body = crate::bplist::encode(&crate::bplist::Value::dict(vec![
+        ("type", crate::bplist::Value::str("requestUI")),
+    ]));
+    let reply = control.request("POST", "/command", &body, "application/x-apple-binary-plist", &[], Duration::from_secs(3)).await?;
+    crate::resource_trace::validate_ack("REQUEST_UI", &reply)
+}
+
 /// 外部（Kotlin 侧）投喂给引擎的数据事件。
 pub enum SourceEvent {
     CarWithTouch(TouchInput),
@@ -44,6 +52,8 @@ pub enum SourceEvent {
     CancelSelfAsr(u64),
     RequestAudioOwnership(PlaybackIntent, std::time::Instant),
     PhoneMediaPlayback { playing: bool, at: std::time::Instant },
+    PhoneMediaBoundary { at: std::time::Instant },
+    MediaBoundary { generation: u64, at: std::time::Instant },
     /// 视频编码器产出一帧（H.264 Annex B，可能含 SPS/PPS/IDR）。
     VideoFrame { pts_us: u64, data: Vec<u8> },
     VideoFrameTagged { pts_us:u64, data:Vec<u8>, codec:crate::video_format::VideoCodec, origin:FrameOrigin },
@@ -55,6 +65,8 @@ pub enum SourceEvent {
     VoiceAudioData { rate:u32, channels:u8, data:Vec<u8> },
     VoiceAudioStop,
     ResetNavigationAudio,
+    NavigationRouteStarted,
+    NavigationRouteEnded,
     AuxFallback { kind:crate::aux_setup::Kind, samples:Vec<i16> },
     /// 音频流停止。
     AudioStop { tts: bool },
@@ -143,6 +155,8 @@ pub struct EngineConfig {
     pub carwith_cached_canvas: bool,
     #[serde(default)]
     pub carwith_cached_max_fps: Option<u32>,
+    #[serde(default)]
+    pub carwith_recover_missing_first_frame: bool,
     #[serde(default)]
     pub carwith_source_max_edge: Option<u32>,
     #[serde(default)]
@@ -303,7 +317,7 @@ pub async fn run_engine(
     let video_queue_observer = video_rx.observer();
     let (audio_tx, audio_rx) = mpsc::unbounded_channel::<SourceEvent>();
     let fallback_audio_tx=audio_tx.clone();
-    let auxiliary_input = Arc::new(crate::aux_audio::Input::new(
+    let auxiliary_input = Arc::new(crate::aux_audio::Input::for_session(
         cfg.carlife_source && !cfg.system_carlife_source,
         cfg.head_unit_profile == "bmw_id85" && cfg.independent_navigation_audio,
     ));
@@ -355,7 +369,14 @@ pub async fn run_engine(
                             CarLifeEvent::NavigationReplay(replay) => {
                                 replay.with_current(|update, sampled_at| crate::emit_carwith_navigation(navigation_token, Some(update), false, Some(sampled_at)));
                             }
-                            CarLifeEvent::Navigation(update) => crate::emit_carwith_navigation(navigation_token, update.as_ref(), false, None),
+                            CarLifeEvent::Navigation(update) => {
+                                match update.as_ref().map(|update| update.action) {
+                                    Some(1) => { let _ = atx.send(SourceEvent::NavigationRouteStarted); }
+                                    Some(3) => { let _ = atx.send(SourceEvent::NavigationRouteEnded); }
+                                    _ => (),
+                                }
+                                crate::emit_carwith_navigation(navigation_token, update.as_ref(), false, None);
+                            }
                             CarLifeEvent::VideoFrame { pts_us, data } => {
                                 let _ = vtx.send(SourceEvent::VideoFrameTagged { pts_us, data, codec:crate::video_format::VideoCodec::H264, origin });
                             }
@@ -483,6 +504,16 @@ pub async fn run_engine(
                         }
                         Some(SourceEvent::PhoneMediaPlayback { playing, at }) => {
                             playback_input.observe_phone_playback(playing, at);
+                            if !playing {
+                                if let Some(generation) = playback_input.playback_boundary(at) {
+                                    let _ = audio_tx.send(SourceEvent::MediaBoundary { generation, at });
+                                }
+                            }
+                        }
+                        Some(SourceEvent::PhoneMediaBoundary { at }) => {
+                            if let Some(generation) = playback_input.playback_boundary(at) {
+                                let _ = audio_tx.send(SourceEvent::MediaBoundary { generation, at });
+                            }
                         }
                         Some(ev) => {
                             let to_audio = matches!(
@@ -492,6 +523,7 @@ pub async fn run_engine(
                                     | SourceEvent::VoiceAudioData { .. }
                                     | SourceEvent::VoiceAudioStop
                                     | SourceEvent::ResetNavigationAudio
+                                    | SourceEvent::NavigationRouteStarted | SourceEvent::NavigationRouteEnded
                                     | SourceEvent::AuxFallback{..}
                                     | SourceEvent::AudioStop { .. }
                                     | SourceEvent::AudioData { .. }
@@ -724,12 +756,8 @@ pub async fn run_engine(
                 }
                 request = host_ui_rx.recv() => {
                     if request.is_none() { return; }
-                    let body = crate::bplist::encode(&crate::bplist::Value::dict(vec![
-                        ("type", crate::bplist::Value::str("requestUI")),
-                    ]));
-                    match control.request("POST", "/command", &body, "application/x-apple-binary-plist", &[], Duration::from_secs(3)).await {
-                        Ok(reply) if reply.status() == 200 => emit_log("AIRPLAY: requestUI accepted; CarPlay session/audio retained"),
-                        Ok(reply) => emit_log(&format!("AIRPLAY: requestUI rejected: {}", reply.first_line)),
+                    match request_host_ui(&control).await {
+                        Ok(()) => emit_log("AIRPLAY: requestUI accepted; CarPlay session/audio retained"),
                         Err(e) => emit_log(&format!("AIRPLAY: requestUI failed: {e}")),
                     }
                 }
@@ -851,6 +879,7 @@ async fn audio_pump(
 ) {
     let mut out: Option<AudioOut> = None;
     let mut levels = crate::audio_levels::MainAudioLevels::default();
+    let mut navigation_levels = crate::audio_levels::NavigationMediaLevels::default();
     let mut paused = false;
     let mut hold_mixed_voice = false;
     let mut commands_open = true;
@@ -887,6 +916,7 @@ async fn audio_pump(
     let mut clock_source_frames=0u64;
     let mut clock_source_epoch=0u64;
     let mut clock_source_changed_ns = 0;
+    let mut media_boundary_at = None;
     let mut navigation_probe: Option<crate::nav_media_diagnostics::MediaProbe> = None;
     let mut realtime_flush_ack = auxiliary.realtime_flush_ack.subscribe();
     loop {
@@ -928,7 +958,7 @@ async fn audio_pump(
         // An installed stream can inherit PCM already queued at the same mixer rate.
         if !media_mix.is_empty() { pacing.note_media_queued(); }
         tokio::select! {
-            _ = stop_a.notified() => return,
+            _ = stop_a.notified() => { navigation_levels.select(None); return; },
             command = commands.recv(), if commands_open => match command {
                 Some(MainCommand::ObserveNavigationTeardown(marker)) => {
                     let Some(sender) = out.as_mut() else { continue; };
@@ -1152,6 +1182,22 @@ async fn audio_pump(
                         auxiliary.stop(crate::aux_setup::Kind::Navigation);
                     }
                 }
+                Some(SourceEvent::NavigationRouteStarted) => auxiliary.begin_navigation_route(),
+                Some(SourceEvent::NavigationRouteEnded) => auxiliary.end_navigation_route(),
+                Some(SourceEvent::MediaBoundary { generation, at }) => {
+                    if auxiliary.boundary_guard(generation).is_none() { continue; }
+                    media_boundary_at = Some(at);
+                    media_mix.clear();
+                    media_remain.clear();
+                    clock_source_epoch = clock_source_epoch.wrapping_add(1);
+                    clock_source_changed_ns = crate::timing::monotonic_at(at);
+                    if let Some(sender) = out.as_mut() {
+                        sender.invalidate_media_diagnostics();
+                        if tts_mix.is_empty() && voice.mix.is_empty() && duck_hold == 0 {
+                            sender.flush_media_boundary(&auxiliary, generation, at);
+                        }
+                    }
+                }
                 Some(SourceEvent::AudioStop { tts: false }) => {
                     clock_source_epoch=clock_source_epoch.wrapping_add(1);
                     clock_source_changed_ns = crate::timing::monotonic_nanos();
@@ -1171,6 +1217,10 @@ async fn audio_pump(
                         }
                         if route!=crate::aux_audio::Route::Mix {continue;}
                     } else {
+                        if media_boundary_at.is_some_and(|boundary| received_at < boundary ||
+                            capture_nanos.is_some_and(|stamp| stamp < crate::timing::monotonic_at(boundary))) {
+                            continue;
+                        }
                         // Observe at dequeue. The take and return may both occur
                         // while select is suspended, with old audio still in transit.
                         let ownership = refresh_main_pcm_ownership(out.as_ref(), &auxiliary,
@@ -1216,7 +1266,7 @@ async fn audio_pump(
                     }
                 }
                 Some(_) => {}
-                None => return,
+                None => { navigation_levels.select(None); return; },
             },
             _ = sync_tick.tick() => {
                 if let (Some(probe), Some(sender)) = (&mut navigation_probe, &out) {
@@ -1305,7 +1355,11 @@ async fn audio_pump(
                 pacing.observe_tick(missed, skipped, late, aux_without_media);
                 let tts_active = !tts_mix.is_empty() || !voice.mix.is_empty();
                 if tts_active { duck_hold = 40; } // ~410ms 尾音保持
-                let target = if duck_hold > 0 { 0.25f32 } else { 1.0f32 };
+                let navigation_gain = auxiliary.navigation_gain_scope();
+                navigation_levels.select(navigation_gain.map(|scope| (scope, sender_id.map(|id| id.stream_id), generation)));
+                let navigation_duck = main_owned && navigation_gain.is_some_and(|scope| scope.local_duck);
+                let ducking = duck_hold > 0 || navigation_duck;
+                let target = if ducking { 0.25f32 } else { 1.0f32 };
                 gain += (target - gain) * 0.15;
 
                 let media_clock = out.as_ref().filter(|sender| sender.scheduled_main_clock && ready_media > 0)
@@ -1326,6 +1380,7 @@ async fn audio_pump(
                     sender.observe_media_tick(rtp_generation, missed != 0, dropped_media);
                     if defer_pcm_mix { None } else { sender.media_recovery_fade() }
                 });
+                let measure_navigation_gain = navigation_levels.active() && main_owned;
                 for i in 0..mixed.len() / 2 {
                     // 混音队列里是**交错立体声**（每帧含 L、R 两个样本）。
                     // 之前每帧只取一个样本再左右都填它——只消费了一半数据、还把立体声
@@ -1336,6 +1391,10 @@ async fn audio_pump(
                     } else {
                         (0, 0, gain)
                     };
+                    if measure_navigation_gain && !defer_pcm_mix && i < ready_media {
+                        navigation_levels.observe(ml, media_gain);
+                        navigation_levels.observe(mr, media_gain);
+                    }
                     if defer_pcm_mix {
                         // The PCM sender checks the catch-up deadline before applying the media gain.
                         mixed[i * 2] = ml;
@@ -1354,7 +1413,7 @@ async fn audio_pump(
                     }
                 }
                 hold_mixed_voice = defer_voice;
-                stats.lock().ducking = duck_hold > 0;
+                stats.lock().ducking = ducking;
                 levels.observe_prepared(mixed, gain, defer_pcm_mix, defer_aux);
                 let mix = crate::audio_pacing::StageSpan::since(mix_started);
                 pacing.costs.mix_us = pacing.costs.mix_us.max(u128::from(mix.duration_ns() / 1_000));
@@ -1378,11 +1437,12 @@ async fn audio_pump(
                         let aux_mix = defer_aux.then(|| crate::audio_out::MainAudioMix {
                             navigation: &mut tts_mix, speech: (!defer_voice).then_some(&mut voice.mix),
                             media_gain: gain,
+                            navigation_levels: measure_navigation_gain.then_some((&mut navigation_levels, ready_media)),
                         });
                         a.send_main_tick_with_recovery(mixed, generation, recovery_deadline, current_due, rtp_generation, aux_mix).await
                     };
                     if a.realtime_flush_enabled {
-                        let current_playback = if result.is_ok() && duck_hold == 0 { auxiliary.flush_playback_generation() } else { None };
+                        let current_playback = if result.is_ok() && !ducking { auxiliary.flush_playback_generation() } else { None };
                         if let Some(cut) = a.take_realtime_flush(current_playback) {
                             auxiliary.realtime_flush.send_replace(Some(cut));
                         }
@@ -1488,6 +1548,7 @@ pub(crate) async fn video_pump(
     carwith_profile: Option<String>, fps:u32, source_owner:Option<u64>,
     carwith_source_max_edge: Option<u32>,
 ) {
+    use crate::pipeline::VideoOutputMode;
     let diagnostic_phase = VideoLogLease(source_owner.and_then(crate::carwith_source::diagnostic_phase));
     let transcode = carwith_profile.is_some();
     let mut converter = crate::video_transcode::Router::for_carwith_profile(
@@ -1607,13 +1668,17 @@ pub(crate) async fn video_pump(
             },
             ev = async {
                 if !converted.is_empty() {
-                    if let Some(gap) = video_rx.take_discontinuity() { (false, Some(gap)) }
-                    else { (true, converted.pop_front()) }
+                    if let Some(gap) = video_rx.take_discontinuity() { (None, Some(gap)) }
+                    else if let Some(unit) = converted.pop_front() {
+                        let crate::video_transcode::Unit { pts, data, codec, origin, transcoded } = unit;
+                        let mode = if transcoded { VideoOutputMode::Transcoded } else { VideoOutputMode::Passthrough };
+                        (Some(mode), Some(SourceEvent::VideoFrameTagged { pts_us: pts, data, codec, origin }))
+                    } else { (None, None) }
                 } else {
                     let connection = sender.as_ref().and_then(ScreenSender::connection_id);
-                    (false,video_rx.recv(connection).await)
+                    (None,video_rx.recv(connection).await)
                 }
-            } => { let (processed,ev)=ev; match ev {
+            } => { let (output_mode,ev)=ev; match ev {
                 Some(SourceEvent::VideoBacklogDropped { frames, bytes, oldest_ms }) => {
                     if outback_projection.is_some() { video_pipeline.lock().outback_presented = None; }
                     converted.clear();
@@ -1662,7 +1727,7 @@ pub(crate) async fn video_pump(
                         SourceEvent::VideoFrameTagged {pts_us,data,codec,origin}=>(pts_us,data,codec,origin),
                         _=>unreachable!(),
                     };
-                    if !processed {
+                    if output_mode.is_none() {
                         stats.lock().source_units += 1;
                         if recovering_backlog && (waiting_for_live_sync || origin == FrameOrigin::Cached) {
                             match crate::screen::recovery_access_unit(codec, &data, origin) {
@@ -1688,18 +1753,7 @@ pub(crate) async fn video_pump(
                             let allowed=sender.as_ref().map(|s|s.hevc_allowed()).unwrap_or(false);
                             // Do not initialize a codec until the current screen transport is installed.
                             if sender.is_none() {before_ready_units+=1;continue;}
-                            let (units, resync_screen) = converter.input_for_screen(allowed, pts_us, data, codec, origin);
-                            if resync_screen {
-                                if let Some(s) = sender.as_mut() {
-                                    s.reset_source();
-                                    s.note_keyframe_request("live_fps_limit");
-                                }
-                                if let Some(owner) = source_owner { crate::carwith_source::request_fresh_video(owner); }
-                                else { crate::emit_force_keyframe(); }
-                            }
-                            for unit in units {
-                                converted.push_back(SourceEvent::VideoFrameTagged {pts_us:unit.pts,data:unit.data,codec:unit.codec,origin:unit.origin});
-                            }
+                            converted.extend(converter.input(allowed, pts_us, data, codec, origin));
                             continue;
                         }
                     }
@@ -1753,6 +1807,9 @@ pub(crate) async fn video_pump(
                                 let mut pipeline = video_pipeline.lock();
                                 if let Some(conn) = s.connection_id() {
                                     pipeline.main_video_clock = Some((conn, pts, crate::timing::monotonic_nanos()));
+                                    if pipeline.main_video_connection.as_ref().is_some_and(|current| current.id == conn) {
+                                        pipeline.video_output_mode = Some(output_mode.unwrap_or(VideoOutputMode::SelfDrawn));
+                                    }
                                 }
                                 if let Some((projection, content)) = converter.outback_content() {
                                     if pipeline.outback_projection == Some(projection) { pipeline.outback_presented = Some(content); }
@@ -1786,9 +1843,7 @@ pub(crate) async fn video_pump(
             }},
             _ = tick.tick() => {
                 if transcode && sender.is_some() {
-                    for unit in converter.poll() {
-                        converted.push_back(SourceEvent::VideoFrameTagged {pts_us:unit.pts,data:unit.data,codec:unit.codec,origin:unit.origin});
-                    }
+                    converted.extend(converter.poll());
                 }
                 // 屏幕流 keepAlive 帧（明文、1s 节流；缺它 Audi MMI 3315 10.2s 拆轮）
                 if let Some(s) = sender.as_mut() {
@@ -1875,6 +1930,7 @@ mod video_pump_tests {
     use tokio::io::AsyncReadExt;
     #[tokio::test]
     async fn backlog_recovery_writes_fresh_sync_on_the_same_encrypted_connection() {
+        use crate::pipeline::VideoOutputMode;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let phone = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (mut car, _) = listener.accept().await.unwrap();
@@ -1883,10 +1939,12 @@ mod video_pump_tests {
         let stats = Arc::new(Mutex::new(PumpStat::default()));
         let stop = Arc::new(Notify::new());
         let pipeline = Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
-        let pump = tokio::spawn(video_pump(stop, stats, true, pipeline, rx, video_rx, None, 30, None, None));
-        commands.send(crate::screen_session::ScreenCommand::Install(ScreenSender::new(
+        let pump = tokio::spawn(video_pump(stop, stats, true, pipeline.clone(), rx, video_rx, None, 30, None, None));
+        let mut sender = ScreenSender::new(
             phone.into_split().1, crate::screen::ScreenCipher::ChaCha([7; 32]), 1920, 720, false,
-        ))).await.unwrap();
+        );
+        sender.attach_diagnostics(pipeline.clone(), 1);
+        commands.send(crate::screen_session::ScreenCommand::Install(sender)).await.unwrap();
         tokio::task::yield_now().await;
         let sync = |stamp, origin, tag| SourceEvent::VideoFrameTagged {
             pts_us: stamp, codec: crate::video_format::VideoCodec::H264, origin,
@@ -1905,8 +1963,10 @@ mod video_pump_tests {
             crate::crypto::chacha_open(&[7;32], &crate::crypto::nonce64(nonce), &body, &header).unwrap()
         }
         tokio::time::timeout(Duration::from_secs(2), async {
+            assert_eq!(pipeline.lock().video_output_mode, None);
             source.send(sync(1000, FrameOrigin::Live, 2)).unwrap();
             assert_eq!(read_frame(&mut car, 0).await, [0,0,0,2,0x65,2]);
+            assert_eq!(pipeline.lock().video_output_mode, Some(VideoOutputMode::SelfDrawn));
             // Fill the FIFO without yielding, as if the video pump were writing a large frame.
             for n in 0..33 {
                 source.send(SourceEvent::VideoFrame {pts_us:2000+n,data:vec![0,0,1,0x41,3]}).unwrap();
@@ -1914,6 +1974,10 @@ mod video_pump_tests {
             source.send(sync(3000, FrameOrigin::Cached, 4)).unwrap();
             source.send(sync(4000, FrameOrigin::Live, 5)).unwrap();
             assert_eq!(read_frame(&mut car, 1).await, [0,0,0,2,0x65,5]);
+            let (paused, result) = tokio::sync::oneshot::channel();
+            commands.send(crate::screen_session::ScreenCommand::Pause(paused)).await.unwrap();
+            result.await.unwrap();
+            assert_eq!(pipeline.lock().video_output_mode, None);
         }).await.unwrap();
         pump.abort();
     }

@@ -244,6 +244,9 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         finally { android.os.Binder.restoreCallingIdentity(identity) }
     }
 
+    override fun isWifiSelectionAwaitingChoice(token: String): Boolean =
+        android.os.Binder.getCallingUid() == appContext?.applicationInfo?.uid && wifiSelection.isAwaitingChoice(token)
+
     override fun hasSavedWifiWithAutojoin(ssid: String): Boolean {
         if (android.os.Binder.getCallingUid() != appContext?.applicationInfo?.uid) return false
         val identity = android.os.Binder.clearCallingIdentity()
@@ -266,6 +269,12 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     override fun stopBluetoothDiscoverable(token: String): String {
         val identity = android.os.Binder.clearCallingIdentity()
         return try { bluetoothDiscovery.stop(token) }
+        finally { android.os.Binder.restoreCallingIdentity(identity) }
+    }
+
+    override fun renewBluetoothDiscoverable(token: String): String {
+        val identity = android.os.Binder.clearCallingIdentity()
+        return try { bluetoothDiscovery.renew(token) }
         finally { android.os.Binder.restoreCallingIdentity(identity) }
     }
 

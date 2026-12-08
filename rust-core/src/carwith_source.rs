@@ -226,10 +226,12 @@ fn prepare_source(
         width:cfg.width,height:cfg.height,fps:cfg.carwith_fps(),
         source_max_edge:cfg.carwith_source_max_edge(),
         source_budget:source_budget.clone(),
+        recover_missing_first_frame: !system && cfg.carwith_recover_missing_first_frame,
         cached_system_canvas:system_canvas.filter(|_|system || cfg.denso_outback_hint),
         bt_address:if system && !cfg.hu_bt_address.is_empty() {cfg.hu_bt_address.clone()} else {cfg.device_id.clone()},
         bt_name:if system && !cfg.hu_bt_name.is_empty() {cfg.hu_bt_name.clone()} else {"HyperCar".into()},
-        navigation_updates:cfg.carwith_navigation_enabled,microphone:microphone.clone(),vehicle_gps:Some(vehicle_gps.clone())};
+        navigation_updates:cfg.carwith_navigation_enabled || cfg.enable_audio && cfg.independent_navigation_audio,
+        microphone:microphone.clone(),vehicle_gps:Some(vehicle_gps.clone())};
     let (hub,mut events)=CarLifeHub::connect(config,"127.0.0.1".into(),stop.clone(),Some(display.clone()),
         reopen)?;
     let feed=Arc::new(Mutex::new(Feed::default()));let sink=feed.clone();
@@ -334,6 +336,21 @@ mod tests {
         assert_eq!(*rate.borrow(),None);
         feed.receive(CarLifeEvent::AudioInit{tts:false,rate:48000,channels:2});
         assert_eq!(*rate.borrow(),Some(48000));
+    }
+
+    #[test]
+    fn route_end_retains_carwith_tts_format_until_audio_stop() {
+        let mut feed = Feed::default();
+        feed.receive(CarLifeEvent::AudioInit { tts: false, rate: 48_000, channels: 2 });
+        feed.receive(CarLifeEvent::AudioInit { tts: true, rate: 16_000, channels: 1 });
+        feed.receive(CarLifeEvent::Navigation(Some(crate::carlife::navigation::NavigationUpdate {
+            action: 3, turn: None, distance: None, road: String::new(),
+        })));
+        assert!(feed.formats[1].is_some());
+        feed.receive(CarLifeEvent::AudioStop { tts: true });
+        assert!(feed.formats[1].is_none());
+        assert_eq!(*feed.media_rate.borrow(), Some(48_000));
+        assert!(feed.formats[0].is_some());
     }
     #[tokio::test]
     async fn pause_before_prepare_does_not_revive_retired_attempt() {

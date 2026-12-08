@@ -15,6 +15,7 @@ mod audio_out;
 mod audio_diagnostics;
 mod audio_levels;
 mod nav_media_diagnostics;
+mod nav_recovery_diagnostics;
 mod audio_clock;
 mod audio_selfcheck;
 mod audio_metrics;
@@ -48,7 +49,7 @@ mod rtsp;
 mod resource_trace;
 mod rtsp_uri;
 mod screen;
-mod screen_qos;
+mod traffic_qos;
 mod screen_write;
 mod video_queue;
 mod h264;
@@ -473,14 +474,15 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendWif
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendIap2(
     env: JNIEnv, _class: JClass, id: jlong, generation: jlong, bytes: JByteArray,
     hud_message_id: jint, hud_serial: jlong, ticket: jlong, hud_first: jboolean, first_write_deadline: jlong,
-    live_first: jboolean, hud_replay_route: jlong, hud_replay_component: jint,
+    live_first: jboolean, hud_replay_route: jlong, hud_replay_component: jint, hud_replay_maneuver_index: jint,
     hud_lane_route: jlong, hud_lane_grant: jlong,
 ) -> jboolean {
     if id <= 0 || first_write_deadline < 0 || hud_replay_route < 0 ||
         hud_lane_route < 0 || hud_lane_grant < 0 || (hud_lane_route == 0) != (hud_lane_grant == 0) { return JNI_FALSE; }
     let replay = if hud_replay_route > 0 {
-        let Ok(component) = u16::try_from(hud_replay_component) else { return JNI_FALSE; };
-        Some((hud_replay_route as u64, component))
+        let (Ok(component), Ok(maneuver_index)) =
+            (u16::try_from(hud_replay_component), u8::try_from(hud_replay_maneuver_index)) else { return JNI_FALSE; };
+        Some((hud_replay_route as u64, component, maneuver_index))
     } else { None };
     match env.convert_byte_array(&bytes) {
         Ok(data) => if wifi_iap2::send_packet(id as u64, generation as u64, data, hud_message_id, hud_serial,
@@ -493,12 +495,13 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendIap
 
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap2HudReplayWritten(
-    _env: JNIEnv, _class: JClass, id: jlong, route: jlong, component: jint, message_id: jint,
+    _env: JNIEnv, _class: JClass, id: jlong, route: jlong, component: jint, message_id: jint, maneuver_index: jint,
 ) -> jboolean {
-    let (Ok(component), Ok(message)) = (u16::try_from(component), u16::try_from(message_id)) else {
+    let (Ok(component), Ok(message), Ok(maneuver_index)) =
+        (u16::try_from(component), u16::try_from(message_id), u8::try_from(maneuver_index)) else {
         return JNI_FALSE;
     };
-    if id > 0 && route > 0 && wifi_iap2::hud_replay_written(id as u64, route as u64, component, message) {
+    if id > 0 && route > 0 && wifi_iap2::hud_replay_written(id as u64, route as u64, component, message, maneuver_index) {
         JNI_TRUE
     } else { JNI_FALSE }
 }
@@ -1286,6 +1289,20 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushNav
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStopNavigationAudio(
     _env:JNIEnv,_class:JClass,
 ) {send_navigation_audio(engine::SourceEvent::AudioStop{tts:true});}
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeResetNavigationAudio(
+    _env:JNIEnv,_class:JClass,
+) {send_navigation_audio(engine::SourceEvent::ResetNavigationAudio);}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeBeginNavigationRoute(
+    _env: JNIEnv, _cls: JClass,
+) { send_navigation_audio(engine::SourceEvent::NavigationRouteStarted); }
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeEndNavigationRoute(
+    _env: JNIEnv, _class: JClass,
+) { send_navigation_audio(engine::SourceEvent::NavigationRouteEnded); }
 
 #[cfg(test)]
 mod navigation_audio_jni_tests {
@@ -1339,6 +1356,14 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeNotifyM
         && h.source_tx.send(engine::SourceEvent::PhoneMediaPlayback {
             playing: playing == JNI_TRUE, at: std::time::Instant::now(),
         }).is_ok()) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeNotifyMediaBoundary(
+    _env: JNIEnv, _class: JClass,
+) -> jboolean {
+    ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested()
+        && h.source_tx.send(engine::SourceEvent::PhoneMediaBoundary { at: std::time::Instant::now() }).is_ok()) as jboolean
 }
 
 #[no_mangle]

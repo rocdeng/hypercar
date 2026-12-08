@@ -100,7 +100,8 @@ internal class MediaDiagnosticLog(
                     " iap2 rx=0x6800 non-media/undeclared HID " in line || iap2HidFrame.containsMatchIn(line))
 
         fun queuesNativeLine(line: String): Boolean = queuesInputLine(line) ||
-            line.startsWith("BMW-AUDIO-ROUTE: ") ||
+            line.startsWith("NAV-RECOVERY: ") || line.startsWith("CALL-STATE: ") ||
+            line.startsWith("BMW-AUDIO-ROUTE: ") || line.startsWith("AUDIO-QOS: ") ||
             line.startsWith("M2PRO: ") ||
             line.startsWith("VIDEO-FEEDBACK: ") || line.startsWith("VIDEO-QUEUE: ") ||
             line.startsWith("VIDEO-QOS: ") || line.startsWith("VIDEO: reset source ") ||

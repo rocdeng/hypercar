@@ -41,6 +41,8 @@ class Iap2LinkEngine(
     private val rfcommHudWriteFeedback: Boolean = false,
     private val rfcommWriteFeedback: Boolean = false,
     rfcommReceivePacketLimit: Int = MAX_PACKET_BYTES,
+    private val acceptWifiSynAckConfirmation: Boolean = false,
+    private val lincolnBootstrapAckDelay: Boolean = false,
 ) {
     private val receivePacketLimit = if (reliableTransport) MAX_PACKET_BYTES else rfcommReceivePacketLimit
 
@@ -215,6 +217,7 @@ class Iap2LinkEngine(
             // No other data sequence was assigned while this first fragment was cancellable.
             if (rfcommHudWriteFeedback || rfcommWriteFeedback) {
                 lastOutputMillis = writtenAt
+                if (start.receiveWatermark == lastReceivedInOrder) lincolnAckDeadline = null
                 onFrameSent?.invoke(CONTROL_ACKNOWLEDGEMENT, packet.sequence, start.receiveWatermark,
                     packet.sessionId ?: controlSessionId(), packet.payload.size)
             }
@@ -344,6 +347,7 @@ class Iap2LinkEngine(
 
     /** 诊断：每个入向链路帧的摘要，真车排查用。 */
     var onFrameReceived: ((control: Int, sequence: Int, ack: Int, sessionId: Int, size: Int) -> Unit)? = null
+    internal var onWifiSynAckConfirmation: ((String) -> Unit)? = null
 
     /** 诊断：每个出向链路帧的摘要（仅链路层帧，用于对照真车协商时序）。 */
     var onFrameSent: ((control: Int, sequence: Int, ack: Int, sessionId: Int, size: Int) -> Unit)? = null
@@ -444,6 +448,8 @@ class Iap2LinkEngine(
     var onLinkRestart: ((String) -> Unit)? = null
     // Wi-Fi drains CSM responses before flushing a required standalone ACK.
     private var pendingReliableAck = false
+    private var lincolnAckDeadline: Long? = null
+    private var lincolnMfiComplete = false
     internal val zeroRetryAndAckMode: Boolean
         get() {
             val peer = peerSynchronization ?: return false
@@ -551,7 +557,7 @@ class Iap2LinkEngine(
 
     fun nextDeadlineMillis(): Long? {
         val keepAlive = keepAliveDeadlineMillis()
-        return listOfNotNull(markerDeadline, syncDeadline, nextRetryDeadlineMillis(), keepAlive).minOrNull()
+        return listOfNotNull(markerDeadline, syncDeadline, nextRetryDeadlineMillis(), keepAlive, lincolnAckDeadline).minOrNull()
     }
 
     internal fun nextRetryDeadlineMillis(): Long? =
@@ -606,6 +612,10 @@ class Iap2LinkEngine(
         // NORMAL 态裸 ACK 保活（§9j 未定项②落地）：等待窗口内 RFCOMM 静默会触发
         // BMW 空闲拆链；按对端声明的 ackTimeout 发裸 ACK（无对端值时 1s 兜底）。
         if (state == State.NORMAL) {
+            if (lincolnAckDeadline?.let { it <= nowMillis } == true) {
+                rfcommBootstrapLog?.invoke("LINCOLN-IAP2 ACK standalone ack=$lastReceivedInOrder reason=deadline")
+                sendAcknowledgement()
+            }
             val keepAlive = keepAliveDeadlineMillis()
             if (keepAlive != null && keepAlive <= nowMillis) {
                 sendAcknowledgement()
@@ -894,6 +904,8 @@ class Iap2LinkEngine(
         socketWrites.clear()
         writeCallbacks.clear()
         pendingReliableAck = false
+        lincolnAckDeadline = null
+        lincolnMfiComplete = false
         lastMarkerEchoMillis = null
         lastOutputMillis = nowMillis
         unacknowledged.clear()
@@ -937,6 +949,32 @@ class Iap2LinkEngine(
             // 发起方 SYN，属于「它已应答」的信号，再回一条就会形成双方互回 SYN|ACK
             // 的无限乒乓（单测暴露：两个引擎互相喂帧时协商永不收敛、CPU 空转）。
             val isPureSyn = (control and CONTROL_ACKNOWLEDGEMENT) == 0
+            if (!isPureSyn && reliableTransport && passiveNegotiation && acceptWifiSynAckConfirmation) {
+                if (state != State.NEGOTIATING) return
+                val echo = synchronizationEcho ?: return
+                val expectedSequence = nextSequence(echo.peerSequence)
+                val result = when {
+                    ack != echo.ownSequence -> "wrong_ack"
+                    echo.writeTicket == 0L || writtenSynAck != echo.writeTicket -> "unconfirmed_write"
+                    sequence != expectedSequence -> "wrong_sequence"
+                    // The decoder omits reserved session aliases. Compare the wire length too.
+                    payload.size != 10 + echo.reply.sessions.size * 3 ||
+                        sync.sessions != echo.reply.sessions -> "wrong_sessions"
+                    else -> "accepted"
+                }
+                onWifiSynAckConfirmation?.invoke(
+                    "result=$result seq=$sequence expected_seq=$expectedSequence ack=$ack expected_ack=${echo.ownSequence} " +
+                        "sessions=${sync.sessions.joinToString { "${it.id}/${it.kind}/${it.version}" }} " +
+                        "expected_sessions=${echo.reply.sessions.joinToString { "${it.id}/${it.kind}/${it.version}" }}",
+                )
+                if (result == "accepted") {
+                    // HFT1 consumes the next peer sequence for its final confirmation.
+                    lastReceivedInOrder = sequence
+                    writePacket(null, sentSequence, CONTROL_ACKNOWLEDGEMENT, 0)
+                    handleAcknowledgement(ack, nowMillis)
+                }
+                return
+            }
             if (control == CONTROL_SYNCHRONIZE && state == State.NORMAL) {
                 val previous = synchronizationEcho
                 if (previous?.peerSequence == sequence && previous.peerOffer == sync) return
@@ -972,7 +1010,8 @@ class Iap2LinkEngine(
                 if (echo == null) return
                 val echoWasWritten = !trackPacketWrites ||
                     (echo.writeTicket != 0L && writtenSynAck == echo.writeTicket)
-                if (control != CONTROL_ACKNOWLEDGEMENT || ack != echo.ownSequence || !echoWasWritten) return
+                if (ack != echo.ownSequence || !echoWasWritten) return
+                if (control != CONTROL_ACKNOWLEDGEMENT) return
                 val linkAck = payload == null && sessionId == 0 && sequence == echo.peerSequence
                 val negotiatedEa = reliableTransport && sessionId == EA_COMPATIBILITY_SESSION.id &&
                     EA_COMPATIBILITY_SESSION in echo.reply.sessions
@@ -1195,6 +1234,7 @@ class Iap2LinkEngine(
             return
         }
         if (zeroRetryAndAckMode && sequence in outOfOrder) return
+        val singleInOrderFrame = distance == 1 && outOfOrder.isEmpty()
         if (zeroRetryAndAckMode) {
             val deadline = zeroAckGapDeadline
             // A later sequence already observed on the same ordered socket rules out
@@ -1226,7 +1266,9 @@ class Iap2LinkEngine(
         if (state != State.NORMAL) return
         if (outOfOrder.isEmpty()) {
             zeroAckGapDeadline = null
-            sendAcknowledgement()
+            if (!singleInOrderFrame || !deferLincolnBootstrapAck(sessionId, payload, receivedAtMillis)) {
+                sendAcknowledgement()
+            }
         } else if (zeroRetryAndAckMode) {
             // Removing an earlier gap must not charge its wait to a later one.
             // Duplicates never replace a buffered record or extend its deadline.
@@ -1321,7 +1363,8 @@ class Iap2LinkEngine(
             trackHudAcknowledgement(packet)
             val trackForRetry = packet.awaitAck && retriesEnabled
             val needsCompletion = trackForRetry && trackPacketWrites ||
-                socketWriteFeedback && (packet.onWritten != null || packet.onWrittenAt != null)
+                (socketWriteFeedback || rfcommHudWriteFeedback && bulk?.isHud == true) &&
+                    (packet.onWritten != null || packet.onWrittenAt != null)
             writeDataPacket(packet, needsCompletion = needsCompletion, firstAttempt = true)
             if (!socketWriteFeedback) packet.onWrittenAt?.invoke(nowMillis)
             if (!packet.awaitAck) {
@@ -1420,9 +1463,26 @@ class Iap2LinkEngine(
         writePacket(null, sentSequence, CONTROL_ACKNOWLEDGEMENT, 0)
     }
 
+    private fun deferLincolnBootstrapAck(sessionId: Int, payload: ByteArray, receivedAtMillis: Long): Boolean {
+        if (!lincolnBootstrapAckDelay || reliableTransport || lincolnMfiComplete || lincolnAckDeadline != null ||
+            sessionId != controlSessionId() || payload.size < Iap2Csm.HEADER_BYTES ||
+            readU16(payload, 0) != 0x4040 || readU16(payload, 2) != payload.size) return false
+        val messageId = readU16(payload, 4)
+        when (messageId) {
+            Iap2MessageIds.IDENTIFICATION_INFORMATION, Iap2MessageIds.ACCESSORY_AUTHENTICATION_SERIAL_NUMBER,
+            Iap2MessageIds.MFI_CERTIFICATE, Iap2MessageIds.MFI_RESPONSE -> Unit
+            else -> return false
+        }
+        val delay = minOf(LINCOLN_BOOTSTRAP_ACK_MILLIS,
+            peerSynchronization?.acknowledgementTimeoutMillis ?: DEFAULT_ACK_TIMEOUT_MILLIS)
+        lincolnAckDeadline = receivedAtMillis + delay
+        rfcommBootstrapLog?.invoke("LINCOLN-IAP2 ACK deferred ack=$lastReceivedInOrder id=0x${messageId.toString(16)} fallbackMs=$delay")
+        return true
+    }
+
     /** NORMAL 态保活截止时刻：对端声明的 ackTimeout（无对端值/未进 NORMAL 时为 null）。 */
     private fun keepAliveDeadlineMillis(): Long? {
-        if (reliableTransport) return null
+        if (reliableTransport || lincolnAckDeadline != null) return null
         if (state != State.NORMAL) return null
         val interval = (peerSynchronization?.acknowledgementTimeoutMillis ?: DEFAULT_ACK_TIMEOUT_MILLIS).coerceIn(100, 10_000)
         return lastOutputMillis + interval
@@ -1437,7 +1497,11 @@ class Iap2LinkEngine(
     ) {
         if (state == State.DEAD) return
         // Every ACK-bearing packet confirms the current receive watermark, including CSM replies.
-        if (control and CONTROL_ACKNOWLEDGEMENT != 0) pendingReliableAck = false
+        if (control and CONTROL_ACKNOWLEDGEMENT != 0) {
+            pendingReliableAck = false
+            // Guarded writes settle only after the transport actually writes the frame.
+            if (recordOutput) lincolnAckDeadline = null
+        }
         if (recordOutput) onFrameSent?.invoke(control, sequence, lastReceivedInOrder, sessionId, payload?.size ?: 0)
         val length = payload?.size?.plus(HEADER_BYTES + 1) ?: HEADER_BYTES
         val frame = ByteArray(length)
@@ -1466,6 +1530,7 @@ class Iap2LinkEngine(
         packet: Packet, needsCompletion: Boolean = false, cancellable: Boolean = false, firstAttempt: Boolean = false,
         hudFirst: Boolean = false, rfcommControlFirst: Boolean = false,
     ) {
+        if (lincolnBootstrapAckDelay && packet.mfi == MfiControl.SUCCESS) lincolnMfiComplete = true
         if (needsCompletion) {
             packet.writeTicket = ++nextWriteTicket
             val deadline = if (firstAttempt && cancellable) packet.bulk?.firstWriteDeadline ?: 0 else 0
@@ -1525,6 +1590,7 @@ class Iap2LinkEngine(
         pendingEvents.clear()
         sendBacklog.clear()
         pendingReliableAck = false
+        lincolnAckDeadline = null
         pendingEvents += Event.Dead(reason)
     }
 
@@ -1675,6 +1741,7 @@ class Iap2LinkEngine(
 
         /** 无对端声明时的 ackTimeout 兜底（同时用作裸 ACK 保活间隔）。 */
         private const val DEFAULT_ACK_TIMEOUT_MILLIS = 1_000
+        private const val LINCOLN_BOOTSTRAP_ACK_MILLIS = 100
 
         private fun sequenceDistance(
             sequence: Int,

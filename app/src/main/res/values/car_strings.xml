@@ -138,6 +138,7 @@
     <string name="car_projection_shizuku_failed">Could not create the app display. Check Shizuku.</string>
     <string name="car_projection_app_closed">The app closed during projection</string>
     <string name="car_projection_app_failed">Could not open the app in the card</string>
+    <string name="car_projection_landscape_failed">Could not open the app in landscape on the head unit</string>
     <string name="car_map_loading">Opening map…</string>
     <string name="car_map_opening">Opening %1$s…</string>
     <string name="car_map_shizuku_failed">Could not connect to Shizuku. Check that it is running and HyperCar has access.</string>
@@ -160,6 +161,10 @@
     <string name="car_turn_uturn">Make a U-turn</string>
     <string name="car_turn_straight">Continue straight</string>
     <string name="car_turn_roundabout_enter">Enter the roundabout</string>
+    <string name="car_turn_roundabout_left">Turn left at the roundabout</string>
+    <string name="car_turn_roundabout_right">Turn right at the roundabout</string>
+    <string name="car_turn_roundabout_straight">Go straight at the roundabout</string>
+    <string name="car_turn_roundabout_uturn">Make a U-turn at the roundabout</string>
     <string name="car_turn_roundabout_exit">Exit the roundabout</string>
     <string name="car_turn_continue">Continue ahead</string>
     <string name="car_turn_and_road">%1$s %2$s</string>

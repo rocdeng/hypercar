@@ -1,5 +1,6 @@
 package io.github.hypercar.iap2
 
+import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.navigation.NavigationCue
 import io.github.hypercar.navigation.NavigationDestinationTarget
 import java.io.IOException
@@ -37,7 +38,7 @@ internal class WifiIap2Protocol(
     socketWriteFeedback: Boolean = false,
     private val destinationTransportCurrent: (Long) -> Boolean = { true },
     private val navigationConfirmed: ((Long, Long) -> Boolean)? = null,
-    private val hudReplayWritten: ((Long, Int, Int) -> Boolean)? = null,
+    private val hudReplayWritten: ((Long, Int, Int, Int) -> Boolean)? = null,
     private val navigationGrant: ((Long, Long) -> Long?)? = null,
     private val hudWriteStarted: (Long, Long) -> Boolean = { _, _ -> false },
     private val callControlEnabled: Boolean = profileId == "bmw_id85",
@@ -86,7 +87,8 @@ internal class WifiIap2Protocol(
     private val audiMib3 = profileId == "audi_mib3"
     private val bmwId85 = profileId == "bmw_id85"
     private val requireBmwChallengeProof = bmwId85 && deviceUuidProfileId.ifEmpty { profileId } == "bmw_id85"
-    private val engine = Iap2LinkEngine(reliableTransport = true, declaredWindow = 32, socketWriteFeedback = socketWriteFeedback)
+    private val engine = Iap2LinkEngine(reliableTransport = true, declaredWindow = 32, socketWriteFeedback = socketWriteFeedback,
+        acceptWifiSynAckConfirmation = deviceUuidProfileId.ifEmpty { profileId } == HeadUnitProfiles.HONDA_HFT1_ID)
     private var parser = Iap2Csm.Parser()
     private val media = Iap2MediaSession(log, keyWithRegistration = ::forwardMediaKey)
     private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log, initializeArtworkWithEmptyFile = true,
@@ -153,7 +155,7 @@ internal class WifiIap2Protocol(
     private val hudReplayHistory = HudReplayHistory()
     private val receiverTripCache = if (profileId in setOf("bmw_id85", "bmw_id6", "bmw_id9"))
         RouteGuidanceSession.ReceiverTripCache() else null
-    private var navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, requiresTripMetadata = bmwId85, log = log)
+    private var navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log = log)
     private val destination = Iap2DestinationSession(log) { destinationTransportCurrent(outputGeneration) }
     private val subscriptions = Iap2StatusSubscriptions(log = log, deviceName = deviceName,
         callState = callSample, observeCalls = { callStateSource?.setSubscribed(it) }, wifi = true, clock = callClock,
@@ -299,7 +301,7 @@ internal class WifiIap2Protocol(
             holdHudFirstWrite = false
             authenticated = false
             subscriptions.reset()
-            navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, requiresTripMetadata = bmwId85, log = log)
+            navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, log = log)
             phase = "LINK"
             awaitingFreshSyn = true
             nextWaitLog = 0
@@ -309,6 +311,9 @@ internal class WifiIap2Protocol(
         }
         // Metadata only: never log CSM certificate/challenge/signature payloads.
         engine.onFrameReceived = { ctl, seq, ack, session, size -> trace("RX", ctl, seq, ack, session, size) }
+        engine.onWifiSynAckConfirmation = { detail ->
+            if (tracedFrames <= 128) log("LINK HFT1 final SYN|ACK $detail")
+        }
         engine.onFrameSent = { ctl, seq, ack, session, size -> trace("TX", ctl, seq, ack, session, size) }
         engine.onPeerSynchronizationAdopted = { sync ->
             if (awaitingFreshSyn) {

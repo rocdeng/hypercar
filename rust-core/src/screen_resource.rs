@@ -185,13 +185,13 @@ impl ScreenSession {
             self.control.udp_media.set(110, false);
             let response = self.control.request("TEARDOWN", "/", &body, "application/x-apple-binary-plist", &[], Duration::from_secs(3)).await?;
             crate::emit_log(&format!("SCREEN-LIFECYCLE: screen-only TEARDOWN status={}; audio/control retained", response.status()));
-            if response.status() != 200 { return Err(format!("屏幕 TEARDOWN 被拒 {}", response.first_line)); }
+            validate_screen_teardown(&response, &self.uuid)?;
             state.negotiated = false;
         }
         Ok(())
     }
 
-    pub async fn reconcile_resource(&self, modes: &Arc<Mutex<Modes>>) -> Result<(), String> {
+    pub async fn reconcile_resource(&self, modes: &Arc<Mutex<Modes>>, audio_return: Option<u64>) -> Result<(), String> {
         // Event dispatch is already running before the initial global RECORD. It may update
         // arbitration, but no lifecycle SETUP can precede successful session activation.
         if !self.activated.load(Ordering::Acquire) { return Ok(()); }
@@ -209,6 +209,9 @@ impl ScreenSession {
             crate::emit_log(&format!("SCREEN-LIFECYCLE: modes feedback revision={revision} RTSP_status={} business_status={business:?}; receiver display unconfirmed", response.status()));
             if response.status() != 200 || business.is_some_and(|s| s != 0) {
                 return Err("画面资源声明未被接受".into());
+            }
+            if let Some(epoch) = audio_return.filter(|_| crate::audio_resource::response_accepted(response.status(), &response.body)) {
+                self.control.confirm_receiver_audio_return(modes, epoch);
             }
             if modes.lock().screen_grant_generation() != revision { continue; }
             let failed = self.params.pipeline.lock().video_stream == "FAILED";
@@ -266,6 +269,25 @@ impl ScreenSession {
         crate::emit_log(&format!("SCREEN-LIFECYCLE: stream installed revision={revision}; fresh config/IDR requested; global RECORD retained"));
         Ok(true)
     }
+}
+
+fn validate_screen_teardown(reply: &crate::rtsp::RtspMessage, uuid: &str) -> Result<(), String> {
+    const STAGE: &str = "SCREEN_TEARDOWN";
+    crate::resource_trace::validate_ack(STAGE, reply)?;
+    if reply.body.is_empty() { return Ok(()); }
+    let body = bplist::parse(&reply.body).map_err(|_| format!("{STAGE} malformed response"))?;
+    if let Some(streams) = body.get("streams") {
+        let streams = streams.as_array().ok_or_else(|| format!("{STAGE} invalid streams"))?;
+        for stream in streams {
+            if stream.as_dict().is_none()
+                || stream.get("type").is_some_and(|value| value.as_int() != Some(110))
+                || stream.get("uuid").is_some_and(|value| value.as_str() != Some(uuid))
+                || stream.get("status").is_some_and(|value| value.as_int() != Some(0)) {
+                return Err(format!("{STAGE} rejected stream or identity mismatch"));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -337,7 +359,7 @@ pub(crate) mod tests {
         }
         fn reconcile(&self)->tokio::task::JoinHandle<Result<(),String>> {
             let session=self.session.clone();let modes=self.modes.clone();
-            tokio::spawn(async move {session.reconcile_resource(&modes).await})
+            tokio::spawn(async move {session.reconcile_resource(&modes, None).await})
         }
         fn update(&self,f:impl FnOnce(&mut Modes)) {
             let mut modes=self.modes.lock();f(&mut modes);
@@ -950,6 +972,25 @@ pub(crate) mod tests {
                 f.video_frame(&mut video,id).await;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn screen_business_rejection_leaves_allocation_pending_cleanup() {
+        let (mut f, _peer, _, worker) = streaming_for_recovery().await;
+        f.update(|modes| borrow(modes, 100));
+        let task = f.reconcile();
+        f.modes_reply(2).await;
+        let teardown = read(&mut f.car).await;
+        assert!(teardown.first_line.starts_with("TEARDOWN "));
+        let rejected = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(110)), ("status", Value::int(-1)),
+        ])]))]));
+        reply(&mut f.car, &teardown, 200, &rejected).await;
+        assert!(task.await.unwrap().unwrap_err().contains("SCREEN_TEARDOWN"));
+        assert!(f.session.resource_state.lock().await.negotiated);
+        worker.abort();
+        let mut byte = [0];
+        assert!(tokio::time::timeout(Duration::from_millis(30), f.car.read(&mut byte)).await.is_err());
     }
 
     #[tokio::test]
