@@ -347,9 +347,9 @@ fun LiquidGlassNavBar(
                 }
             }
 
-            // 3. 顶层可拖动液态玻璃凸透镜（实时折射下方背景 + 经过的图标文字）
-            val lensScaleX = 1f + 0.08f * dragProgress
-            val lensScaleY = 1f + 0.18f * dragProgress
+            // 3. 顶层可拖动液态玻璃凸透镜（实时折射下方背景 + 经过的图标文字；拖动时上下略高于底栏）
+            val lensScaleX = 1f + 0.12f * dragProgress
+            val lensScaleY = 1f + 0.36f * dragProgress
             val baseLensWidthDp = slotWidthDp
             val baseLensHeightDp = 46.dp
             val lensWidthDp = baseLensWidthDp * lensScaleX
@@ -417,7 +417,12 @@ fun LiquidGlassNavBar(
                         }
                     }
                     .drawBehind {
-                        // 把底栏内容（含折射背景和 4 个 Tab 图标）1:1 对齐透镜位置，交给 AGSL 做凸透镜折射
+                        // 先画底层真实页面，再叠画底栏内容：透镜上下探出底栏边缘的区域也能无缝折射页面
+                        val lensInBackdropX = (barOriginInRoot.x - backdropOriginInRoot.x) + lensLeftPx
+                        val lensInBackdropY = (barOriginInRoot.y - backdropOriginInRoot.y) + lensTopPx
+                        translate(left = -lensInBackdropX, top = -lensInBackdropY) {
+                            drawLayer(backdropLayer)
+                        }
                         translate(left = -lensLeftPx, top = -lensTopPx) {
                             drawLayer(barContentLayer)
                         }
