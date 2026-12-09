@@ -21,8 +21,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -39,6 +41,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -57,8 +60,14 @@ import androidx.lifecycle.withResumed
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -100,6 +109,7 @@ import io.github.hypercar.ui.theme.HyperCarTheme
 import io.github.hypercar.ui.theme.MintGreen
 import io.github.hypercar.ui.components.LiquidGlassNavBar
 import io.github.hypercar.ui.components.LiquidGlassNavItem
+import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
 import io.github.hypercar.ui.theme.SurfaceInset
 import io.github.hypercar.update.UpdateCenter
 import io.github.hypercar.update.UpdateUiState
@@ -399,25 +409,33 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
     val navItems = tabs.map { tab ->
         LiquidGlassNavItem(label = stringResource(tab.title), icon = tab.icon)
     }
+    val backdropLayer = rememberGraphicsLayer()
+    var backdropOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+    val navBarClearance = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 92.dp
+
     Box(modifier = Modifier.fillMaxSize()) {
-        HyperCarBackground()
-        Scaffold(
-            containerColor = Color.Transparent,
-            topBar = { StatusStrip(link = currentLink) },
-            bottomBar = {
-                LiquidGlassNavBar(
-                    items = navItems,
-                    selectedIndex = tabIndex,
-                    onSelect = { tabIndex = it },
-                )
-            },
-        ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-            ) {
-                Crossfade(
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .onGloballyPositioned { coords -> backdropOriginInRoot = coords.positionInRoot() }
+                .drawWithContent {
+                    backdropLayer.record { this@drawWithContent.drawContent() }
+                    drawLayer(backdropLayer)
+                },
+        ) {
+            HyperCarBackground()
+            CompositionLocalProvider(LocalFloatingNavBarClearance provides navBarClearance) {
+                Scaffold(
+                    containerColor = Color.Transparent,
+                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                    topBar = { StatusStrip(link = currentLink) },
+                ) { innerPadding ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding),
+                    ) {
+                        Crossfade(
                 targetState = current,
                 animationSpec = tween(300),
                 label = "tab-crossfade",
@@ -472,10 +490,20 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
                     )
 
                     AppTab.About -> AboutScreen()
+                        }
+                    }
                 }
             }
+            }
         }
-    }
+        LiquidGlassNavBar(
+            items = navItems,
+            selectedIndex = tabIndex,
+            onSelect = { tabIndex = it },
+            backdropLayer = backdropLayer,
+            backdropOriginInRoot = backdropOriginInRoot,
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
     }
 }
 

@@ -171,6 +171,7 @@ fun HomeScreen(
                         onOpenShizuku = onOpenShizukuSettings,
                         degradedHint = degradedChipHint(snapshot, startup),
                     )
+                    Spacer(modifier = Modifier.height(io.github.hypercar.ui.components.LocalFloatingNavBarClearance.current))
                 }
                 Column(
                     modifier = Modifier
@@ -185,7 +186,7 @@ fun HomeScreen(
                             ?: io.github.hypercar.core.PipelineDiagnostics())
                     }
                     FirstConnectGuideCard(startup, snapshot, pairingGuideExpanded) { pairingGuideExpanded = !pairingGuideExpanded }
-
+                    Spacer(modifier = Modifier.height(io.github.hypercar.ui.components.LocalFloatingNavBarClearance.current))
                 }
             }
         } else {
@@ -226,7 +227,7 @@ fun HomeScreen(
                 }
                 FirstConnectGuideCard(startup, snapshot, pairingGuideExpanded) { pairingGuideExpanded = !pairingGuideExpanded }
 
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(8.dp + io.github.hypercar.ui.components.LocalFloatingNavBarClearance.current))
             }
         }
     }

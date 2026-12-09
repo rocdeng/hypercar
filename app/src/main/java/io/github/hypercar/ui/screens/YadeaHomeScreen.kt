@@ -159,13 +159,17 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
             Row(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)) { ConnectionCard() }
+                    verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    ConnectionCard()
+                    Spacer(Modifier.height(io.github.hypercar.ui.components.LocalFloatingNavBarClearance.current))
+                }
                 Column(
                     Modifier.weight(1f).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     PreviewPanel(state)
                     YadeaAudioOutputPanel(sectionTitle = stringResource(R.string.phone_yadea_output_device))
+                    Spacer(Modifier.height(io.github.hypercar.ui.components.LocalFloatingNavBarClearance.current))
                 }
             }
         } else {
@@ -176,6 +180,7 @@ internal fun YadeaHomeScreen(startup: StartupReadiness, state: YadeaSessionState
                     PreviewPanel(state)
                     YadeaAudioOutputPanel(sectionTitle = stringResource(R.string.phone_yadea_output_device))
                 }
+                Spacer(Modifier.height(io.github.hypercar.ui.components.LocalFloatingNavBarClearance.current))
             }
         }
     }

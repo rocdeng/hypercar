@@ -253,7 +253,7 @@ fun SettingsScreen(
                     }
                     SettingsPage.HeadUnitPicker -> Unit
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(8.dp + io.github.hypercar.ui.components.LocalFloatingNavBarClearance.current))
             }
         }
     }

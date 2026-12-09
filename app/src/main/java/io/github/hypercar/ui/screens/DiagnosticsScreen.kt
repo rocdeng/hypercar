@@ -320,6 +320,7 @@ private fun LogList(logs: List<String>, modifier: Modifier = Modifier) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
+                contentPadding = PaddingValues(bottom = io.github.hypercar.ui.components.LocalFloatingNavBarClearance.current),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 // 反转显示：最新日志在最上方

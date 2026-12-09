@@ -216,7 +216,7 @@ fun AboutScreen(modifier: Modifier = Modifier) {
                 )
             }
         }
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(8.dp + io.github.hypercar.ui.components.LocalFloatingNavBarClearance.current))
     }
 }
 
