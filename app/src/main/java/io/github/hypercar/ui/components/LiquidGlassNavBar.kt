@@ -165,20 +165,20 @@ fun LiquidGlassNavBar(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 10.dp),
+            .padding(horizontal = 20.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(64.dp)
+                .height(54.dp)
                 .onGloballyPositioned { coords ->
                     barOriginInRoot = coords.positionInRoot()
                 },
         ) {
             val barWidthPx = with(density) { maxWidth.toPx() }
             val barHeightPx = with(density) { maxHeight.toPx() }
-            val innerPadDp = 5.dp
+            val innerPadDp = 4.dp
             val innerPadPx = with(density) { innerPadDp.toPx() }
             val contentWidthPx = (barWidthPx - innerPadPx * 2f).coerceAtLeast(1f)
             val slotWidthPx = contentWidthPx / items.size
@@ -324,17 +324,18 @@ fun LiquidGlassNavBar(
                                 contentDescription = item.label,
                                 tint = tint,
                                 modifier = Modifier
-                                    .size(22.dp)
+                                    .size(20.dp)
                                     .graphicsLayer {
                                         scaleX = iconScale
                                         scaleY = iconScale
                                     },
                             )
-                            Spacer(modifier = Modifier.height(2.dp))
+                            Spacer(modifier = Modifier.height(1.dp))
                             Text(
                                 text = item.label,
                                 style = MaterialTheme.typography.labelSmall.copy(
-                                    fontSize = 11.sp,
+                                    fontSize = 10.sp,
+                                    lineHeight = 12.sp,
                                     fontWeight = if (isHighlighted) FontWeight.SemiBold else FontWeight.Medium,
                                 ),
                                 color = tint,
@@ -350,7 +351,7 @@ fun LiquidGlassNavBar(
             val lensScaleX = 1f + 0.08f * dragProgress
             val lensScaleY = 1f + 0.18f * dragProgress
             val baseLensWidthDp = slotWidthDp
-            val baseLensHeightDp = 54.dp
+            val baseLensHeightDp = 46.dp
             val lensWidthDp = baseLensWidthDp * lensScaleX
             val lensHeightDp = baseLensHeightDp * lensScaleY
             val lensWidthPx = with(density) { lensWidthDp.toPx() }

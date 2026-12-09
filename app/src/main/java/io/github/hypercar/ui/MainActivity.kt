@@ -411,7 +411,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
     }
     val backdropLayer = rememberGraphicsLayer()
     var backdropOriginInRoot by remember { mutableStateOf(Offset.Zero) }
-    val navBarClearance = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 92.dp
+    val navBarClearance = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 76.dp
 
     Box(modifier = Modifier.fillMaxSize()) {
         Box(
