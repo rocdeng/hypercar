@@ -1,4 +1,4 @@
-﻿@file:Suppress("DEPRECATION")   // 平台 API / 旧图标名已废弃但当前无替代，统一在此抑制
+@file:Suppress("DEPRECATION")   // 平台 API / 旧图标名已废弃但当前无替代，统一在此抑制
 package io.github.hypercar.ui
 
 import androidx.compose.ui.platform.LocalConfiguration
@@ -35,11 +35,7 @@ import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -102,8 +98,9 @@ import io.github.hypercar.ui.theme.ElectricCyan
 import io.github.hypercar.ui.theme.HyperCarBackground
 import io.github.hypercar.ui.theme.HyperCarTheme
 import io.github.hypercar.ui.theme.MintGreen
+import io.github.hypercar.ui.components.LiquidGlassNavBar
+import io.github.hypercar.ui.components.LiquidGlassNavItem
 import io.github.hypercar.ui.theme.SurfaceInset
-import io.github.hypercar.ui.theme.SurfaceNavBar
 import io.github.hypercar.update.UpdateCenter
 import io.github.hypercar.update.UpdateUiState
 import io.github.hypercar.ui.theme.TextPrimary
@@ -399,51 +396,28 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
         )
     }
 
-    Scaffold(
-        containerColor = DeepSpace,
-        topBar = { StatusStrip(link = currentLink) },
-        bottomBar = {
-            NavigationBar(
-                containerColor = SurfaceNavBar,
-                tonalElevation = 0.dp,
+    val navItems = tabs.map { tab ->
+        LiquidGlassNavItem(label = stringResource(tab.title), icon = tab.icon)
+    }
+    Box(modifier = Modifier.fillMaxSize()) {
+        HyperCarBackground()
+        Scaffold(
+            containerColor = Color.Transparent,
+            topBar = { StatusStrip(link = currentLink) },
+            bottomBar = {
+                LiquidGlassNavBar(
+                    items = navItems,
+                    selectedIndex = tabIndex,
+                    onSelect = { tabIndex = it },
+                )
+            },
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
             ) {
-                tabs.forEachIndexed { index, tab ->
-                    NavigationBarItem(
-                        selected = tabIndex == index,
-                        onClick = { tabIndex = index },
-                        icon = {
-                            Icon(
-                                imageVector = tab.icon,
-                                contentDescription = stringResource(tab.title),
-                                modifier = Modifier.size(22.dp),
-                            )
-                        },
-                        label = {
-                            Text(
-                                text = stringResource(tab.title),
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1,
-                            )
-                        },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = ElectricCyan,
-                            selectedTextColor = ElectricCyan,
-                            unselectedIconColor = TextSecondary,
-                            unselectedTextColor = TextSecondary,
-                            indicatorColor = ElectricCyan.copy(alpha = 0.14f),
-                        ),
-                    )
-                }
-            }
-        },
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
-            HyperCarBackground()
-            Crossfade(
+                Crossfade(
                 targetState = current,
                 animationSpec = tween(300),
                 label = "tab-crossfade",
@@ -501,6 +475,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
                 }
             }
         }
+    }
     }
 }
 
