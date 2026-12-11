@@ -13,16 +13,21 @@ object CarTargetPolicy {
     fun acceptsIncoming(explicitTarget: String?, peer: String?): Boolean =
         explicitTarget.isNullOrBlank() || explicitTarget.equals(peer, ignoreCase = true)
 
-    /** An ACL hint and previously paired cars order candidates; only a user-selected target excludes other cars. */
-    fun outgoingCandidates(
-        explicitTarget: String?,
+    internal fun matchesSelectedBond(explicitTarget: String?, peer: String?, bonded: Boolean): Boolean =
+        bonded && !explicitTarget.isNullOrBlank() && explicitTarget.equals(peer, ignoreCase = true)
+
+    /**
+     * The ACL hint can prioritize a bonded peer even before its SDP cache is populated.
+     * Previously paired cars also get priority, and personal audio/wearable devices are skipped
+     * so they cannot occupy the automatic outbound loop.
+     */
+    internal fun automaticOutgoingCandidates(
         aclHint: String?,
         bonded: List<String>,
         knownCars: Set<String> = emptySet(),
         isLikelyNonCar: (String) -> Boolean = { false },
         hasIap2: (String) -> Boolean,
     ): List<String> {
-        if (!explicitTarget.isNullOrBlank()) return bonded.filter { it.equals(explicitTarget, true) }
         val known = knownCars.map { it.trim() }.filter { it.isNotEmpty() }
         fun isKnownCar(address: String): Boolean = known.any { it.equals(address, ignoreCase = true) }
         return bonded
