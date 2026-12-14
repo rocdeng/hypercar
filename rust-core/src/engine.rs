@@ -62,7 +62,7 @@ pub enum SourceEvent {
     EncoderResolution { width: u32, height: u32, carwith: bool, source_epoch: Option<u64> },
     /// 音频流开始（tts=true 表示提示音，参与闪避混音）。
     AudioInit { tts: bool, rate: u32, channels: u8 },
-    VoiceAudioInit { rate:u32, channels:u8 },
+    VoiceAudioInit { rate:u32, channels:u8, generation:Option<u64> },
     VoiceAudioData { rate:u32, channels:u8, data:Vec<u8> },
     VoiceAudioStop,
     ResetNavigationAudio,
@@ -116,6 +116,8 @@ pub struct EngineConfig {
     #[serde(default)]
     pub skip_bluetooth_handoff: bool,
     #[serde(default)]
+    pub cadillac_bluetooth_handoff: bool,
+    #[serde(default)]
     pub m2pro_bluetooth_handoff: bool,
     #[serde(default)]
     pub m2pro_can_learn: bool,
@@ -153,6 +155,8 @@ pub struct EngineConfig {
     pub hu_model: String,
     #[serde(default)]
     pub carwith_source_owner: u64,
+    #[serde(default)]
+    pub carlife_receiver_theme: bool,
     #[serde(default)]
     pub carwith_cached_canvas: bool,
     #[serde(default)]
@@ -198,6 +202,10 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
+    fn m2pro_headset_candidate(&self) -> bool {
+        self.m2pro_bluetooth_handoff && self.carlife_source && !self.system_carlife_source && !self.enable_audio
+    }
+
     pub(crate) fn carwith_fps(&self) -> u32 {
         self.fps.clamp(1, 60)
     }
@@ -298,6 +306,7 @@ pub async fn run_engine(
     key_tx: mpsc::UnboundedSender<crate::media_key::QueuedKey>,
     mut key_rx: mpsc::UnboundedReceiver<crate::media_key::QueuedKey>,
     mut source_rx: mpsc::UnboundedReceiver<SourceEvent>,
+    ring_state: tokio::sync::watch::Receiver<i64>,
     shutdown: Arc<crate::shutdown::EngineShutdown>,
     touch_size: Arc<Mutex<(u32, u32)>>,
     pipeline: Arc<Mutex<crate::pipeline::Pipeline>>,
@@ -331,6 +340,7 @@ pub async fn run_engine(
     let prepared = if cfg.carlife_source {Some(crate::carwith_source::attach(cfg.carwith_source_owner)?)} else {None};
     let carwith_media_rate = prepared.as_ref().map(|source|source.media_rate.clone());
     let carwith_display = prepared.as_ref().map(|source|source.display.clone());
+    let carlife_theme = prepared.as_ref().and_then(|source| source.theme.clone());
     let microphone_probe = if cfg.carlife_source {
         prepared.as_ref().and_then(|source|source.microphone.clone())
     } else if cfg.self_microphone_asr {
@@ -349,11 +359,16 @@ pub async fn run_engine(
                 let carwith_ui = host_ui_tx.clone();
                 let navigation_token = cfg.carwith_navigation_token;
                 let carwith = !cfg.system_carlife_source;
+                let headset = cfg.m2pro_headset_candidate();
                 let source_pipeline = pipeline.clone();
                 tasks.spawn(async move {
                     // Keep channel senders and the hub alive for the entire source task.
                     let _input = crate::carwith_source::InputLease(hub);
                     while let Some((ev, origin)) = life_events.recv().await {
+                        if headset {
+                            let verified = source_pipeline.lock().m2pro_verified;
+                            forward_headset_audio(&ev, verified, crate::emit_m2pro_audio);
+                        }
                         match ev {
                             CarLifeEvent::GoToDesktop => {
                                 let queued = carwith_ui.try_send(()).is_ok();
@@ -405,8 +420,8 @@ pub async fn run_engine(
                                 *carwith_touch_size.lock() = size;
                                 let _ = vtx.send(SourceEvent::EncoderResolution { width, height, carwith, source_epoch: Some(source_epoch) });
                             }
-                            CarLifeEvent::VoiceAudioInit {rate,channels} => {
-                                let _=atx.send(SourceEvent::VoiceAudioInit {rate,channels});
+                            CarLifeEvent::VoiceAudioInit {rate,channels,generation} => {
+                                let _=atx.send(SourceEvent::VoiceAudioInit {rate,channels,generation});
                             }
                             CarLifeEvent::VoiceAudioData {rate,channels,data} => {
                                 let _=atx.send(SourceEvent::VoiceAudioData {rate,channels,data});
@@ -649,6 +664,7 @@ pub async fn run_engine(
         request_receiver_stats: cfg.request_receiver_stats,
         bmw_box_bootstrap: cfg.bmw_box_bootstrap,
         skip_bluetooth_handoff: cfg.skip_bluetooth_handoff,
+        cadillac_bluetooth_handoff: cfg.cadillac_bluetooth_handoff,
         m2pro_bluetooth_handoff: cfg.m2pro_bluetooth_handoff,
         m2pro_can_learn: cfg.m2pro_can_learn,
         denso_outback_hint: cfg.denso_outback_hint,
@@ -674,6 +690,7 @@ pub async fn run_engine(
         encoder_size: encoder_size.clone(),
         touch_size: touch_size.clone(),
         carwith_display,
+        carlife_theme,
         carwith_media_rate,
         carwith_stretch: cfg.carlife_source && cfg.carwith_stretch,
         system_carlife_source: system_voice_enabled,
@@ -719,6 +736,7 @@ pub async fn run_engine(
     // Requests share the encrypted control channel, with their own CSeq; feedback continues independently.
     let mut auxiliary=outcome.aux_audio.map(|session| {
         let mut controller = crate::aux_audio::Controller::spawn(session,auxiliary_input.clone(),main_audio_tx.clone(),fallback_audio_tx,shutdown.clone());
+        controller.arm_ringtone(main_audio_tx.clone(), ring_state);
         if call_audio_enabled { controller.arm_calls(main_audio_tx); }
         controller
     });
@@ -811,8 +829,9 @@ pub async fn run_engine(
                 last_frames = frames;
                 last_bytes = bytes;
                 last_tick = tokio::time::Instant::now();
-                let a = astats.lock();
-                emit_stats(fps.max(0) as i32, frames as i64, kbps.max(0) as i64, a.playing, a.ducking);
+                publish_audio_flags(&astats, |playing, ducking| {
+                    emit_stats(fps.max(0) as i32, frames as i64, kbps.max(0) as i64, playing, ducking);
+                });
             }
         });
     }
@@ -1209,8 +1228,8 @@ async fn audio_pump(
                         crate::aux_setup::Kind::Speech => pacing.dropped.voice_overflow += overflow as u64,
                     }
                 }
-                Some(SourceEvent::VoiceAudioInit {rate,channels}) => {
-                    auxiliary.init(crate::aux_setup::Kind::Speech,rate,channels);
+                Some(SourceEvent::VoiceAudioInit {rate,channels,generation}) => {
+                    auxiliary.init_at(crate::aux_setup::Kind::Speech,rate,channels,generation);
                     voice.init(rate,channels);
                     if let Some(sender) = out.as_mut() { sender.invalidate_pcm_auxiliary_retry(); }
                     emit_log(&format!("VOICE-AUDIO: initialized {rate}Hz {channels}ch; independent PCM lane, media resource unchanged"));
@@ -1513,14 +1532,24 @@ async fn audio_pump(
                     }
                 }
                 let mix_started = crate::timing::monotonic_nanos();
-                if duck_hold > 0 { duck_hold -= 1; }
+                let mix_cpu = crate::audio_pacing::thread_cpu_ns();
                 let navigation_independent = auxiliary.independent(crate::aux_setup::Kind::Navigation);
-                let voice_independent = auxiliary.independent(crate::aux_setup::Kind::Speech);
-                if navigation_independent && !tts_mix.is_empty() || voice_independent && !voice.mix.is_empty() {
+                let (clear_mixed_voice, tail) = auxiliary.speech_mix_tick();
+                if let Some(mut tail) = tail.filter(|_| !voice.discarded_reply) {
+                    if mix_rate == 48000 {
+                        voice.mix.append(&mut tail);
+                    } else {
+                        let pcm: Vec<_> = tail.into_iter().flat_map(i16::to_le_bytes).collect();
+                        PcmToStereo::default().push(&pcm, 48000, 2, mix_rate, &mut voice.mix);
+                    }
+                    let limit = voice.queue_limit(mix_rate, hold_mixed_voice);
+                    pacing.dropped.voice_overflow += trim_mixed_pcm(&mut voice.mix, limit) as u64;
+                }
+                if navigation_independent && !tts_mix.is_empty() || clear_mixed_voice && !voice.mix.is_empty() {
                     if let Some(sender) = out.as_mut() { sender.invalidate_pcm_auxiliary_retry(); }
                 }
                 if navigation_independent {tts_mix.clear();tts_remain.clear();}
-                if voice_independent {voice.mix.clear();voice.remain.clear();}
+                if clear_mixed_voice {voice.mix.clear();voice.remain.clear();}
                 let aux_without_media = if ready_media != 0 {
                     None
                 } else if !defer_voice && !voice.mix.is_empty() {
@@ -1531,8 +1560,10 @@ async fn audio_pump(
                     None
                 };
                 pacing.observe_tick(missed, skipped, late, aux_without_media);
-                let tts_active = !tts_mix.is_empty() || !voice.mix.is_empty();
-                if tts_active { duck_hold = 40; } // ~410ms 尾音保持
+                // Keep silent frames for pacing, but don't let digital silence renew ducking.
+                // Look only at this tick (including catch-up), not future queued prompts.
+                let auxiliary_queued = !tts_mix.is_empty() || !voice.mix.is_empty();
+                duck_hold = mixed_duck_hold(duck_hold, &tts_mix, SPF + recovered, !voice.mix.is_empty());
                 let navigation_gain = auxiliary.navigation_gain_scope();
                 navigation_levels.select(navigation_gain.map(|scope| (scope, sender_id.map(|id| id.stream_id), generation)));
                 let navigation_duck = main_owned && navigation_gain.is_some_and(|scope| scope.local_duck);
@@ -1542,7 +1573,7 @@ async fn audio_pump(
 
                 let media_clock = out.as_ref().filter(|sender| sender.scheduled_main_clock && ready_media > 0)
                     .and_then(|_| media_queue_trace.head_clock(media_mix.len() / 2, mix_rate));
-                let aac_probe = navigation_probe.as_ref().filter(|_| !tts_active &&
+                let aac_probe = navigation_probe.as_ref().filter(|_| !auxiliary_queued &&
                     out.as_ref().is_some_and(AudioOut::uses_realtime_aac_worker))
                     .and_then(|probe| {
                         let frames = SPF + recovered;
@@ -1598,8 +1629,8 @@ async fn audio_pump(
                 stats.lock().ducking = ducking;
                 levels.observe_prepared(mixed, gain, defer_media_mix, defer_media_mix);
                 let mix = crate::audio_pacing::StageSpan::since(mix_started);
-                pacing.costs.mix_us = pacing.costs.mix_us.max(u128::from(mix.duration_ns() / 1_000));
-                pacing.costs.mix.observe(mix);
+                let cpu_ns = mix_cpu.and_then(|start| crate::audio_pacing::thread_cpu_ns()?.checked_sub(start));
+                pacing.costs.observe_mix(mix, cpu_ns);
                 if let Some(a) = out.as_mut() {
                     a.main_playback_generation = playback_generation;
                     if a.realtime_flush_enabled && realtime_flush_ack.has_changed().unwrap_or(false) {
@@ -1676,6 +1707,7 @@ async fn audio_pump(
                         rtsp.unwrap_or(0), sender_id.map(|id| id.stream_id), out.as_ref().map(AudioOut::stream_type),
                         levels.take_report(),
                         crate::timing::monotonic_nanos()));
+                    if let Some(line) = out.as_mut().and_then(AudioOut::take_sent_pcm_report) { crate::media_log::offer(line); }
                     if let Some(line) = out.as_mut().and_then(AudioOut::take_aac_level_report) { crate::media_log::offer(line); }
                     let queue = crate::audio_clock::MediaQueue { generation: mixed_generation, rate: mix_rate, frames: media_mix.len()/2 };
                     if let Some((scope,snapshot))=out.as_ref().and_then(|sender|sender.clock_observation(paused,clock_source_epoch,clock_source_frames.total,queue)) {
@@ -1768,7 +1800,14 @@ pub(crate) async fn video_pump(
     let mut tick = tokio::time::interval(Duration::from_millis(16));
     loop {
         let (viewport_revision, viewport_projection) = {
-            let mut pipeline = video_pipeline.lock();
+            // Keep the RTSP readers runnable while waiting for the viewport. No
+            // command or video frame has been dequeued at this point.
+            let Some(mut pipeline) = video_pipeline.try_lock() else {
+                tokio::select! {
+                    _ = stop_v.notified() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(1)) => continue,
+                }
+            };
             if pipeline.viewport_revision == observed_viewport_revision {
                 let failed = sender.is_some() && converter.viewport_failed();
                 if failed && !pipeline.video_projection_failed {
@@ -1829,13 +1868,13 @@ pub(crate) async fn video_pump(
                 Some(crate::screen_session::ScreenCommand::InstallIfOwned { sender: mut next, modes, revision, reply }) => {
                     let accepted = {
                         let state = modes.lock();
-                        if state.can_restore_screen(revision) && next.session_is_live() {
+                        if state.can_open_main(revision) && next.session_is_live() {
                             diagnostic_phase.set_streaming(false);
                             video_pipeline.lock().withdraw_viewport();
                             converter.set_target(next.receiver_size(), video_pipeline.lock().display_max_fps);
                             next.set_viewport_revision(viewport_revision);
                             converted.clear();
-                            next.set_resource_grant(modes.clone(),revision);
+                            next.set_resource_grant(modes.clone(), revision, state.m2pro_transport());
                             if let Some((w,h)) = pending_size.take() { next.set_size(w,h); }
                             video_pipeline.lock().video_stream="READY".into();
                             next.activate_keyframe_trace();
@@ -2172,6 +2211,48 @@ mod video_pump_tests {
     }
 
     #[test]
+    fn m2pro_headset_only_for_verified_carwith_without_airplay_audio() {
+        let mut cfg: EngineConfig = serde_json::from_value(serde_json::json!({
+            "device_id":"test","car_ip":"127.0.0.1","airplay_port":7000,
+            "width":1024,"height":512,"fps":30,"identity_path":"unused",
+            "m2pro_bluetooth_handoff":true,"carlife_source":true,"enable_audio":false
+        })).unwrap();
+        assert!(cfg.m2pro_headset_candidate());
+        cfg.system_carlife_source = true;
+        assert!(!cfg.m2pro_headset_candidate());
+        cfg.system_carlife_source = false;
+        cfg.enable_audio = true;
+        assert!(!cfg.m2pro_headset_candidate());
+        cfg.enable_audio = false;
+        cfg.carlife_source = false;
+        assert!(!cfg.m2pro_headset_candidate());
+        cfg.carlife_source = true;
+        cfg.m2pro_bluetooth_handoff = false;
+        assert!(!cfg.m2pro_headset_candidate());
+
+        let now = std::time::Instant::now();
+        let data = |received_at, tts| CarLifeEvent::AudioData {
+            tts, rate:48000, channels:2, data:vec![1,2,3,4], received_at, media_lane:None,
+        };
+        let mut sent = Vec::new();
+        let mut send = |event: &CarLifeEvent, verified| {
+            forward_headset_audio(event, verified, |tts, rate, channels, pcm| {
+                sent.push((tts,rate,channels,pcm.to_vec()));
+            });
+        };
+        send(&data(now,false), false);
+        send(&data(now - std::time::Duration::from_secs(1),false), true);
+        send(&CarLifeEvent::VoiceAudioData {rate:16000,channels:1,data:vec![1,0]}, true);
+        send(&data(now,false), true);
+        send(&data(now,true), true);
+        send(&CarLifeEvent::VideoReplay, true);
+        send(&CarLifeEvent::NavigationAudioReset, true);
+        send(&CarLifeEvent::SourceReset {cache_cleared:None}, true);
+        assert_eq!(sent, vec![(false,48000,2,vec![1,2,3,4]),(true,48000,2,vec![1,2,3,4]),
+            (true,0,0,vec![]),(false,0,0,vec![]),(true,0,0,vec![])]);
+    }
+
+    #[test]
     fn native_configs_without_navigation_audio_preference_use_mixing() {
         let mut json = serde_json::json!({
             "device_id":"test","car_ip":"127.0.0.1","airplay_port":7000,
@@ -2410,7 +2491,9 @@ impl AudioPumpThread {
         let (complete, done) = tokio::sync::oneshot::channel();
         let (started, ready) = tokio::sync::oneshot::channel();
         let pump = crate::callback_context::inherit(async move {
-            emit_log(&format!("AUDIO-THREAD: dedicated pump tid={}", crate::audio_pacing::thread_id()));
+            // This future runs only on hypercar-audio, never on a shared Tokio worker.
+            let prioritized = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -16) == 0 };
+            emit_log(&format!("AUDIO-THREAD: dedicated pump tid={} priorityGranted={prioritized}", crate::audio_pacing::thread_id()));
             tokio::select! { biased; _ = cancelled => {}, _ = pump => {} }
         });
         let audio_guard = shutdown.track_audio_thread();
@@ -2522,6 +2605,14 @@ impl Drop for EngineTasks {
 // ---------------------------------------------------------------- 音频重采样
 
 /// 判断一段 PCM16LE 是否有实际信号（忽略采集链路的底噪/全 0 静音）。
+fn mixed_duck_hold(previous: u32, navigation: &VecDeque<i16>, frames: usize, voice_active: bool) -> u32 {
+    if voice_active || navigation.iter().take(frames * 2).any(|&sample| sample != 0) {
+        40
+    } else {
+        previous.saturating_sub(1)
+    }
+}
+
 fn pcm_has_signal(raw: &[u8]) -> bool {
     raw.chunks_exact(2).any(|c| {
         let s = i16::from_le_bytes([c[0], c[1]]);
@@ -2592,6 +2683,19 @@ fn mix_audio_sample(media:i16,tts:i16,voice:i16,gain:f32)->i16 {
 #[cfg(test)]
 mod voice_mix_tests {
     use super::*;
+    #[test]
+    fn silent_navigation_decays_ducking_without_cutting_quiet_speech_or_recovery() {
+        let mut navigation = VecDeque::from(vec![0; SPF * 4]);
+        navigation[SPF * 4 - 1] = -1;
+        assert_eq!(mixed_duck_hold(0, &navigation, SPF, false), 0);
+        assert_eq!(mixed_duck_hold(0, &navigation, SPF * 2, false), 40);
+        assert_eq!(mixed_duck_hold(0, &navigation, SPF, true), 40);
+        let mut hold = 40;
+        for _ in 0..200 { hold = mixed_duck_hold(hold, &navigation, SPF, false); }
+        assert_eq!(hold, 0);
+        assert_eq!(navigation.len(), SPF * 4);
+    }
+
     #[test]
     fn mixed_queue_overflow_retires_only_the_oldest_whole_frames() {
         let mut queue = VecDeque::from([-1, 1, -2, 2, -3, 3]);
@@ -2680,6 +2784,12 @@ pub(crate) struct PumpStat {
     bytes: u64,
 }
 
+fn publish_audio_flags(stats: &Mutex<AudioPumpStat>, publish: impl FnOnce(bool, bool)) {
+    // JNI may wait for the UI or a GC. Never hold the mixer's lock across it.
+    let (playing, ducking) = { let a = stats.lock(); (a.playing, a.ducking) };
+    publish(playing, ducking);
+}
+
 #[derive(Default)]
 struct AudioPumpStat {
     payload_bytes: u64,
@@ -2713,7 +2823,7 @@ pub enum CarLifeEvent {
     VideoFrame { pts_us: u64, data: Vec<u8> },
     VideoFrameTagged { pts_us:u64, data:Vec<u8>, codec:crate::video_format::VideoCodec },
     AudioInit { tts: bool, rate: u32, channels: u8 },
-    VoiceAudioInit { rate:u32, channels:u8 },
+    VoiceAudioInit { rate:u32, channels:u8, generation:Option<u64> },
     VoiceAudioData { rate:u32, channels:u8, data:Vec<u8> },
     VoiceAudioStop,
     AudioStop { tts: bool },
@@ -2728,6 +2838,30 @@ pub enum CarLifeEvent {
 pub struct MediaArrival {
     pub lane: u64,
     pub at: std::time::Instant,
+    pub paused: bool,
+}
+
+// Empty PCM drops a lane immediately. A normal TTS stop drains the final syllable.
+pub(crate) fn forward_headset_audio(event: &CarLifeEvent, verified: bool, mut send: impl FnMut(bool, u32, u8, &[u8])) {
+    if !verified { return; }
+    match event {
+        CarLifeEvent::AudioData {tts, rate, channels, data, received_at, media_lane}
+            if (*tts || !media_lane.is_some_and(|arrival| arrival.paused))
+                && received_at.elapsed() <= std::time::Duration::from_millis(250)
+                && (4_000..=192_000).contains(rate) && (1..=2).contains(channels)
+                && !data.is_empty() && data.len() % (2 * *channels as usize) == 0
+                && data.len() <= (*rate as usize / 4) * 2 * *channels as usize =>
+            send(*tts, *rate, *channels, data),
+        CarLifeEvent::AudioInit {tts, ..} => send(*tts, 0, 0, &[]),
+        CarLifeEvent::AudioStop {tts} => send(*tts, 0, u8::from(*tts), &[]),
+        CarLifeEvent::NavigationAudioReset => send(true, 0, 0, &[]),
+        CarLifeEvent::MediaTransportState {active:false, ..} => send(false, 0, 0, &[]),
+        CarLifeEvent::SourceReset {..} => {
+            send(false, 0, 0, &[]);
+            send(true, 0, 0, &[]);
+        }
+        _ => (),
+    }
 }
 
 fn fresh_audio_claim(
@@ -2836,6 +2970,15 @@ mod audio_intent_tests {
 #[cfg(test)]
 mod main_audio_command_tests {
     use super::*;
+    #[test]
+    fn stats_callback_never_blocks_the_mixer() {
+        let stats = Mutex::new(AudioPumpStat { playing: true, ..Default::default() });
+        publish_audio_flags(&stats, |playing, ducking| {
+            assert!(playing && !ducking);
+            stats.try_lock().expect("audio pump must be able to mix during the JNI callback").ducking = true;
+        });
+        assert!(stats.lock().ducking);
+    }
     use tokio::net::UdpSocket;
     #[cfg(target_os = "android")]
     mod media_pacing {
@@ -3555,6 +3698,41 @@ mod main_audio_command_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn mixed_navigation_zero_fill_preserves_first_sound_and_releases_music() {
+        let (sender, peer, _) = output().await;
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        let (events, audio) = mpsc::unbounded_channel();
+        let (_commands, cmd) = mpsc::unbounded_channel();
+        let (claims, mut claimed) = mpsc::channel(4);
+        let stats: Arc<Mutex<AudioPumpStat>> = Arc::default();
+        let task = tokio::spawn(audio_pump(Arc::default(), stats.clone(), claims, rx, audio, cmd,
+            Arc::default(), test_pipeline()));
+        assert!(ready.send(sender).is_ok());
+        let mut packet = [0; 4096];
+        peer.recv(&mut packet).await.unwrap();
+
+        events.send(SourceEvent::AudioInit { tts: true, rate: 48_000, channels: 2 }).unwrap();
+        for (value, ticks) in [(0i16, 2), (1, 1), (0, 45)] {
+            events.send(SourceEvent::AudioData { tts: true, rate: 48_000, channels: 2,
+                data: value.to_le_bytes().repeat(SPF * 2 * ticks), capture_nanos: None, media_lane: None,
+                received_at: std::time::Instant::now() }).unwrap();
+        }
+        events.send(SourceEvent::AudioInit { tts: false, rate: 48_000, channels: 2 }).unwrap();
+        claimed.recv().await.unwrap();
+        for tick in 0..48 {
+            tokio::time::advance(crate::audio_pacing::period(48_000)).await;
+            let n = peer.recv(&mut packet).await.unwrap();
+            let nonce = u64::from_le_bytes(packet[n-8..n].try_into().unwrap());
+            let pcm = crate::crypto::chacha_open(&[7; 32], &crate::crypto::nonce64(nonce),
+                &packet[12..n-8], &packet[4..12]).unwrap();
+            assert_eq!(i16::from_be_bytes([pcm[0], pcm[1]]), if tick == 2 { 1 } else { 0 });
+            assert_eq!(stats.lock().ducking, (2..42).contains(&tick), "tick {tick}");
+        }
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn mixed_navigation_drains_completed_utterances_in_order() {
         let (sender, peer, _) = output().await;
         let (ready, rx) = tokio::sync::oneshot::channel();
@@ -3614,7 +3792,7 @@ mod main_audio_command_tests {
             let nav:Vec<_>=[1000i16,0].into_iter().flat_map(i16::to_le_bytes).collect();
             events.send(SourceEvent::AudioInit{tts:true,rate:24000,channels:2}).unwrap();
             events.send(SourceEvent::AudioData{ capture_nanos: None, media_lane: None,received_at:std::time::Instant::now(),tts:true,rate:24000,channels:2,data:nav.repeat(4800)}).unwrap();
-            events.send(SourceEvent::VoiceAudioInit{rate:16000,channels:1}).unwrap();
+            events.send(SourceEvent::VoiceAudioInit{rate:16000,channels:1, generation:None}).unwrap();
             events.send(SourceEvent::VoiceAudioData{rate:16000,channels:1,data:2000i16.to_le_bytes().repeat(3200)}).unwrap();
             tokio::time::timeout(Duration::from_secs(1),async {
                 loop {
@@ -3648,7 +3826,7 @@ mod main_audio_command_tests {
             let mut reference = PcmToStereo::default();
             reference.push(&input, 16_000, 1, 48_000, &mut expected);
             let init = if navigation { SourceEvent::AudioInit { tts: true, rate: 16_000, channels: 1 } }
-                else { SourceEvent::VoiceAudioInit { rate: 16_000, channels: 1 } };
+                else { SourceEvent::VoiceAudioInit { rate: 16_000, channels: 1, generation:None} };
             let pcm = |data: &[u8]| if navigation {
                 SourceEvent::AudioData { tts: true, rate: 16_000, channels: 1, data: data.to_vec(),
                     capture_nanos: None, media_lane: None, received_at: std::time::Instant::now() }
@@ -3779,7 +3957,7 @@ mod main_audio_command_tests {
         let (reply, done) = tokio::sync::oneshot::channel();
         commands.send(MainCommand::Pause { reply, hold_mixed_voice: true }).unwrap();
         drop(done.await.unwrap());
-        events.send(SourceEvent::VoiceAudioInit { rate: 16000, channels: 1 }).unwrap();
+        events.send(SourceEvent::VoiceAudioInit { rate: 16000, channels: 1, generation:None}).unwrap();
         events.send(SourceEvent::VoiceAudioData { rate: 16000, channels: 1,
             data: 2300i16.to_le_bytes().repeat(1600) }).unwrap();
         events.send(SourceEvent::VoiceAudioData { rate: 16000, channels: 1,
@@ -3849,7 +4027,7 @@ mod main_audio_command_tests {
         let worker=crate::callback_context::spawn(audio_pump(Arc::new(Notify::new()),stats.clone(),claims,rx,audio,command_rx,input.clone(),test_pipeline()));
         // Queue mirrored audio before capabilities arrive. The next independent tick
         // must retire these samples as well as bypassing subsequent source DATA.
-        events.send(SourceEvent::VoiceAudioInit{rate:48000,channels:2}).unwrap();
+        events.send(SourceEvent::VoiceAudioInit{rate:48000,channels:2, generation:None}).unwrap();
         events.send(SourceEvent::VoiceAudioData{rate:48000,channels:2,data:1000i16.to_le_bytes().repeat(12000)}).unwrap();
         events.send(SourceEvent::AudioInit{tts:true,rate:48000,channels:2}).unwrap();
         events.send(SourceEvent::AudioData{ capture_nanos: None, media_lane: None,received_at:std::time::Instant::now(),tts:true,rate:48000,channels:2,data:2000i16.to_le_bytes().repeat(12000)}).unwrap();

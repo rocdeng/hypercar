@@ -9,6 +9,7 @@ mod session;
 mod protocol_selection;
 use protocol_selection::RoundEnd;
 pub(crate) mod vehicle_gps;
+pub(crate) mod theme;
 mod log_sampling;
 mod video;
 pub(crate) mod microphone;
@@ -178,6 +179,7 @@ pub struct CarLifeConfig {
     pub navigation_updates: bool,
     pub microphone: Option<Arc<crate::mic_probe::ProbeControl>>,
     pub(crate) vehicle_gps: Option<Arc<vehicle_gps::PendingLocation>>,
+    pub(crate) theme: Option<theme::ThemeSource>,
     /// `HU_INFO` 里 required 的 `btaddress`（车机蓝牙 MAC）。
     pub bt_address: String,
     /// `HU_INFO` 里 required 的 `btname`（车机蓝牙名）。
@@ -564,7 +566,19 @@ fn carwith_preflight_logs_only_first_access_unit_until_streaming() {
 
 // All CarWith entries share the same local ports. Each task joins its predecessor, including
 // a predecessor cancelled before it got a turn, so a third attempt cannot overtake the first.
+#[cfg(not(test))]
 static LAST_DIALER: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
+
+// Parallel loopback fixtures have independent listeners. Still serialize successive
+// owners of the same seven ports, just as the fixed production ports are serialized.
+#[cfg(test)]
+fn test_dialer(ports: [u16; 7]) -> parking_lot::MappedMutexGuard<'static, Option<tokio::task::JoinHandle<()>>> {
+    use std::collections::BTreeMap;
+    static DIALERS: Mutex<BTreeMap<[u16; 7], Option<tokio::task::JoinHandle<()>>>> = Mutex::new(BTreeMap::new());
+    let mut dialers = DIALERS.lock();
+    dialers.retain(|_, task| task.as_ref().is_some_and(|t| !t.is_finished()));
+    parking_lot::MutexGuard::map(dialers, |map| map.entry(ports).or_default())
+}
 
 pub struct CarLifeHub {
     stop: Arc<DialStop>,
@@ -610,7 +624,10 @@ impl CarLifeHub {
         let input_queue=queue.clone();
         let events_task=events.clone(); let size=encoder_size.clone(); let config=cfg.clone();
         let hub_stop = stop.clone();
+        #[cfg(not(test))]
         let mut last_dialer = LAST_DIALER.lock();
+        #[cfg(test)]
+        let mut last_dialer = test_dialer(ports);
         let previous = last_dialer.take();
         *last_dialer = Some(tokio::spawn(async move {
             if let Some(previous) = previous { let _ = previous.await; }
@@ -759,7 +776,7 @@ impl CarLifeHub {
                     (sockets.next().unwrap(),MediaKind::Media,"MEDIA"),
                     (sockets.next().unwrap(),MediaKind::Tts,"TTS"),
                 ] {
-                    children.spawn(handle_media_client(stream,events_task.clone(),kind,label,Some(state.clone()),stop.diagnostic_phase(),None));
+                    children.spawn(handle_media_client(stream,events_task.clone(),kind,label,Some(state.clone()),stop.diagnostic_phase(),None,config.microphone.clone()));
                 }
                 let vr = sockets.next().unwrap();
                 if let Some(mic) = config.microphone.clone() {
@@ -1044,9 +1061,9 @@ async fn supervise_system_lane(host:String, port:u16, lane:SystemLane, cfg:CarLi
                 _ = stop.cancelled() => return,
                 _ = async {
                     match lane {
-                        SystemLane::Video => handle_media_client(socket,events.clone(),MediaKind::Video,"VIDEO",Some(state.clone()),stop.diagnostic_phase(),retired_encoder).await,
-                        SystemLane::Media => handle_media_client(socket,events.clone(),MediaKind::Media,"MEDIA",Some(state.clone()),stop.diagnostic_phase(),None).await,
-                        SystemLane::Tts => handle_media_client(socket,events.clone(),MediaKind::Tts,"TTS",Some(state.clone()),stop.diagnostic_phase(),None).await,
+                        SystemLane::Video => handle_media_client(socket,events.clone(),MediaKind::Video,"VIDEO",Some(state.clone()),stop.diagnostic_phase(),retired_encoder,None).await,
+                        SystemLane::Media => handle_media_client(socket,events.clone(),MediaKind::Media,"MEDIA",Some(state.clone()),stop.diagnostic_phase(),None,cfg.microphone.clone()).await,
+                        SystemLane::Tts => handle_media_client(socket,events.clone(),MediaKind::Tts,"TTS",Some(state.clone()),stop.diagnostic_phase(),None,None).await,
                         SystemLane::Vr => if let Some(mic)=cfg.microphone.clone() {
                             microphone::run(socket,state.clone(),mic,stop.signal.clone(),events.clone(),stop.diagnostic_phase()).await;
                         } else { drain_stream(socket,state.clone(),events.clone(),stop.diagnostic_phase()).await; },
@@ -1343,6 +1360,7 @@ async fn handle_media_client(
     encryption: Option<session::Shared>,
     diagnostic_phase: Arc<DiagnosticPhase>,
     retired_encoder: Option<u64>,
+    microphone: Option<Arc<crate::mic_probe::ProbeControl>>,
 ) {
     let (mut rd, mut wr) = stream.into_split();
     let is_video = matches!(kind, MediaKind::Video);
@@ -1379,6 +1397,9 @@ async fn handle_media_client(
     static NEXT_AUDIO_LANE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let audio_lane = (!is_video).then(|| NEXT_AUDIO_LANE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let media_lane = audio_lane.filter(|_| matches!(kind, MediaKind::Media));
+    // Keep the pause on this socket, including while a new engine attaches to the source.
+    // Only M2PRO headset replay consumes this flag. Other audio paths still receive the PCM.
+    let mut media_paused = false;
     if let Some(lane) = audio_lane {
         channel_stats.begin_media(diagnostic_phase.source_attempt, lane, rate, channels,
             crate::timing::elapsed_realtime_millis());
@@ -1427,7 +1448,7 @@ async fn handle_media_client(
         };
         // All complete frames from this read share a receive timestamp. Keep the
         // original PCM enqueue timestamp separate for playback and expiry.
-        let media_arrival = media_lane.map(|lane| crate::engine::MediaArrival { lane, at: std::time::Instant::now() });
+        let read_at = std::time::Instant::now();
         match read {
             Ok(0) => {
                 media_lane_state(false);
@@ -1571,6 +1592,7 @@ async fn handle_media_client(
                     let tts = matches!(kind, MediaKind::Tts);
                     match service_type {
                         MEDIA_INIT | TTS_INIT => {
+                            media_paused = false;
                             media_lane_state(true);
                             let (r, c) = parse_audio_init(&payload);
                             if (8_000..=96_000).contains(&r) {
@@ -1604,6 +1626,7 @@ async fn handle_media_client(
                             ));
                         }
                         MEDIA_STOP | TTS_STOP => {
+                            media_paused = true;
                             if channel_stats.has_pcm_window() {
                                 emit_log(&channel_stats.report(label, "beforeStop", buf.len()));
                             }
@@ -1622,6 +1645,7 @@ async fn handle_media_client(
                         }
                         MEDIA_PAUSE | MEDIA_RESUME if !tts => {
                             let resumed = service_type == MEDIA_RESUME;
+                            media_paused = !resumed;
                             let marker = if resumed { "resume" } else { "pause" };
                             if channel_stats.has_pcm_window() {
                                 emit_log(&channel_stats.report(label, marker, buf.len()));
@@ -1632,7 +1656,13 @@ async fn handle_media_client(
                             media_lane_state(resumed);
                         }
                         MEDIA_DATA | TTS_DATA => {
+                            let before = channel_stats.nonzero_samples;
                             let signal = channel_stats.observe_audio_data(tts, service_type, &payload);
+                            if !tts && service_type == MEDIA_DATA && !payload.is_empty() {
+                                if let Some(sink) = microphone.as_ref().and_then(|mic| mic.carwith.as_ref()) {
+                                    sink.observe_media(media_lane, payload.len(), channel_stats.nonzero_samples - before);
+                                }
+                            }
                             if let Some(marker) = signal {
                                 if tts {
                                     emit_log(&channel_stats.report(label, "firstNonSilentPCM", buf.len()));
@@ -1650,7 +1680,9 @@ async fn handle_media_client(
                                 {
                                     if events.send(CarLifeEvent::AudioData {
                                         received_at: std::time::Instant::now(),
-                                        media_lane: media_arrival,
+                                        media_lane: media_lane.map(|lane| crate::engine::MediaArrival {
+                                            lane, at: read_at, paused: media_paused,
+                                        }),
                                         tts,
                                         rate,
                                         channels,
@@ -2004,7 +2036,8 @@ mod voice_downlink_tests {
         let wire=[build_media_frame(0x50002,0,&init),build_media_frame(0x50003,0,&pcm),build_media_frame(0x50004,0,&[])].concat();
         for bytes in wire.chunks(7) {peer.write_all(bytes).await.unwrap();}
         let first=tokio::time::timeout(Duration::from_millis(250),rx.recv()).await;
-        assert!(matches!(first,Ok(Some(CarLifeEvent::VoiceAudioInit{rate:16000,channels:1}))),"assistant INIT must reach independent voice output: {first:?}");
+        assert!(matches!(first,Ok(Some(CarLifeEvent::VoiceAudioInit{rate:16000,channels:1,generation:id})) if id == capture.then_some(generation)),
+            "assistant INIT must carry the capture observed at ingress: {first:?}");
         assert!(matches!(rx.recv().await,Some(CarLifeEvent::VoiceAudioData{rate:16000,channels:1,data}) if data==[1,0,254,255]));
         assert!(matches!(rx.recv().await,Some(CarLifeEvent::VoiceAudioStop)));
         assert_eq!(control.generation(),generation,"downstream audio cannot change microphone capture");
@@ -2023,6 +2056,38 @@ mod media_tts_downlink_tests {
     }
 
     #[tokio::test]
+    async fn m2pro_headset_suppresses_late_media_in_same_read_until_resume_or_init() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let state = session::microphone_test_session();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(handle_media_client(client, tx, MediaKind::Media, "MEDIA",
+            Some(state.clone()), Arc::default(), None, None));
+        let init = state.lock().encrypt(&[8,128,247,2,16,2,24,16]).unwrap();
+        let empty = state.lock().encrypt(&[]).unwrap();
+        let mut wire = Vec::new();
+        for (index, marker) in [MEDIA_INIT, MEDIA_PAUSE, MEDIA_RESUME, MEDIA_STOP, MEDIA_INIT].into_iter().enumerate() {
+            let payload: &[u8] = match marker { MEDIA_INIT => &init, MEDIA_STOP => &[], _ => &empty };
+            wire.extend(build_media_frame(marker, 0, payload));
+            wire.extend(build_media_frame(MEDIA_DATA, 0, &[index as u8 + 1; 4]));
+        }
+        peer.write_all(&wire).await.unwrap();
+        let mut forwarded = Vec::new();
+        let mut received = 0;
+        while received < 5 {
+            let event = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+            if matches!(event, CarLifeEvent::AudioData {..}) { received += 1; }
+            crate::engine::forward_headset_audio(&event, true, |tts, _, _, pcm| {
+                assert!(!tts);
+                forwarded.push(pcm.first().copied().unwrap_or(0));
+            });
+        }
+        worker.abort();
+        assert_eq!(forwarded, [0, 1, 0, 3, 0, 0, 5]);
+    }
+
+    #[tokio::test]
     async fn tts_decrypts_init_and_pcm_preserves_format_and_accepts_empty_stop() {
         exercise_audio(MediaKind::Tts, true, 16000, 1,
             &[8,128,125,16,1,24,16], 0x40001, 0x40003, 0x40002).await;
@@ -2036,7 +2101,7 @@ mod media_tts_downlink_tests {
         let client=TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let(mut peer,_)=listener.accept().await.unwrap();peer.set_nodelay(true).unwrap();
         let state=session::microphone_test_session();let(tx,mut rx)=mpsc::unbounded_channel();
-        let worker=tokio::spawn(handle_media_client(client,tx,kind,if tts {"TTS"}else{"MEDIA"},Some(state.clone()),Arc::default(),None));
+        let worker=tokio::spawn(handle_media_client(client,tx,kind,if tts {"TTS"}else{"MEDIA"},Some(state.clone()),Arc::default(),None,None));
         let encrypted_init=state.lock().encrypt(init).unwrap();
         // The first twelve PCM bytes resemble an outer header. They remain samples;
         // a second header strip or incorrect MEDIA decryption must fail this assertion.

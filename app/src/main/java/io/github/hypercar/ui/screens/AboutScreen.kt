@@ -2,6 +2,7 @@ package io.github.hypercar.ui.screens
 
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
 import io.github.hypercar.R
 import android.content.Intent
 import android.net.Uri
@@ -31,7 +32,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,7 +55,7 @@ import io.github.hypercar.ui.theme.TextPrimary
 import io.github.hypercar.ui.theme.TextSecondary
 import io.github.hypercar.update.UpdateCenter
 import io.github.hypercar.update.UpdateUiState
-import kotlinx.coroutines.launch
+import io.github.hypercar.update.UpdateInstaller
 
 /**
  * 「关于」页（独立 Tab，位于诊断之后）：版本信息、作者、仓库、以及更新检查。
@@ -66,7 +66,6 @@ import kotlinx.coroutines.launch
 @Composable
 fun AboutScreen(modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val state by UpdateCenter.state.collectAsStateWithLifecycle()
     val checking = state is UpdateUiState.Checking
     var versionTaps by remember { mutableIntStateOf(0) }
@@ -170,7 +169,10 @@ fun AboutScreen(modifier: Modifier = Modifier) {
                         Spacer(modifier = Modifier.height(8.dp))
                         CapsuleButton(
                             text = if (s.info.apkUrl != null) stringResource(R.string.phone_download_update) else stringResource(R.string.phone_open_release_page),
-                            onClick = { openUrl(context, s.info.apkUrl ?: s.info.pageUrl) },
+                            onClick = {
+                                if (s.info.apkUrl != null) UpdateInstaller.download(context, s.info)
+                                else openUrl(context, s.info.pageUrl)
+                            },
                             modifier = Modifier.fillMaxWidth(),
                             filled = true,
                             containerColor = MintGreen,
@@ -209,14 +211,14 @@ fun AboutScreen(modifier: Modifier = Modifier) {
                 Spacer(modifier = Modifier.height(10.dp))
                 CapsuleButton(
                     text = if (checking) stringResource(R.string.phone_checking) else stringResource(R.string.phone_check_for_updates),
-                    onClick = { scope.launch { UpdateCenter.check(context) } },
+                    onClick = { UpdateCenter.check(context) },
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !checking,
                     filled = false,
                 )
             }
         }
-        Spacer(modifier = Modifier.height(8.dp + io.github.hypercar.ui.components.LocalFloatingNavBarClearance.current))
+        Spacer(modifier = Modifier.height(8.dp + LocalFloatingNavBarClearance.current))
     }
 }
 

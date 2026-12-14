@@ -10,7 +10,6 @@ import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -29,10 +28,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -52,6 +53,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -66,25 +68,24 @@ import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.hypercar.ui.theme.ElectricCyan
 import io.github.hypercar.ui.theme.LocalAppPalette
-import io.github.hypercar.ui.theme.TextSecondary
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -114,14 +115,17 @@ fun LiquidGlassNavBar(
     onSelect: (Int) -> Unit,
     backdropLayer: GraphicsLayer,
     backdropOriginInRoot: Offset,
+    projectionBusy: Boolean,
     modifier: Modifier = Modifier,
 ) {
     if (items.isEmpty()) return
     val clampedSelected = selectedIndex.coerceIn(items.indices)
     val dark = LocalAppPalette.current.dark
-    val accent = ElectricCyan
+    val accent = if (dark) ElectricCyan else Color(0xFF0750BC)
+    val inactive = if (dark) Color(0xFFB4C4D8) else Color(0xFF464E60)
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val touchSlop = LocalViewConfiguration.current.touchSlop
 
     var barOriginInRoot by remember { mutableStateOf(Offset.Zero) }
@@ -130,11 +134,11 @@ fun LiquidGlassNavBar(
     var hoveredIndex by remember(clampedSelected) { mutableIntStateOf(clampedSelected) }
 
     val barContentLayer = rememberGraphicsLayer()
-    val outerShader = remember {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) RuntimeShader(OUTER_LIQUID_GLASS_AGSL) else null
-    }
-    val lensShader = remember {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) RuntimeShader(LENS_LIQUID_GLASS_AGSL) else null
+    val hardware = LocalView.current.isHardwareAccelerated
+    val shaders = remember(hardware) {
+        if (Build.VERSION.SDK_INT >= 33 && useGlassShaders(Build.VERSION.SDK_INT, hardware)) {
+            glassOrNull { NavShaders() }
+        } else null
     }
 
     val ambientShadowPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL } }
@@ -180,11 +184,27 @@ fun LiquidGlassNavBar(
             val barHeightPx = with(density) { maxHeight.toPx() }
             val innerPadDp = 4.dp
             val innerPadPx = with(density) { innerPadDp.toPx() }
-            val contentWidthPx = (barWidthPx - innerPadPx * 2f).coerceAtLeast(1f)
+            val contentWidthPx = barWidthPx - innerPadPx * 2f
+            if (contentWidthPx <= 0f) return@BoxWithConstraints
             val slotWidthPx = contentWidthPx / items.size
             val slotWidthDp = (maxWidth - innerPadDp * 2) / items.size
 
-            val targetCenterX = innerPadPx + slotWidthPx * (clampedSelected + 0.5f)
+            val selectedSlot = logicalTab(clampedSelected, items.size, rtl)
+            val targetCenterX = innerPadPx + slotWidthPx * (selectedSlot + 0.5f)
+            val blur = remember(density, dark, hardware, projectionBusy) {
+                val radius = with(density) {
+                    (if (projectionBusy) 7.dp else if (dark) 14.dp else 11.dp).toPx()
+                }
+                if (hardware) glassOrNull {
+                    AndroidRenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP)
+                } else null
+            }
+            val outerEffect = remember(shaders, blur, barWidthPx, barHeightPx, dark) {
+                if (Build.VERSION.SDK_INT >= 33 && shaders != null && blur != null && barHeightPx > 0) {
+                    glassOrNull { shaders.outer(blur, barWidthPx, barHeightPx, dark) }
+                } else null
+            }
+            val backdropEffect = outerEffect ?: remember(blur) { blur?.asComposeRenderEffect() }
             val animatedCenterX by animateFloatAsState(
                 targetValue = if (isDragging) dragCenterX else targetCenterX,
                 animationSpec = if (isDragging) {
@@ -194,12 +214,22 @@ fun LiquidGlassNavBar(
                 },
                 label = "liquid-lens-center-x",
             )
-            val dragProgress by animateFloatAsState(
+            val lift by animateFloatAsState(
                 targetValue = if (isDragging) 1f else 0f,
                 animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
                 label = "liquid-lens-drag-progress",
             )
 
+            val dragProgress = lensStrength(lift)
+            val lensWidthDp = slotWidthDp * (1f + 0.08f * dragProgress)
+            val lensHeightDp = minOf(maxHeight, 46.dp * (1f + 0.18f * dragProgress))
+            val lensWidthPx = with(density) { lensWidthDp.toPx() }
+            val lensHeightPx = with(density) { lensHeightDp.toPx() }
+            val lensEffect = remember(shaders, lensWidthPx, lensHeightPx, dark, dragProgress) {
+                if (Build.VERSION.SDK_INT >= 33 && shaders != null && dragProgress > 0f && lensHeightPx > 0f) {
+                    glassOrNull { shaders.lens(lensWidthPx, lensHeightPx, dark, dragProgress) }
+                } else null
+            }
             val activeTabIndex = if (isDragging) hoveredIndex else clampedSelected
 
             // 1. 胶囊外投影（画在最底层，不被 clip）
@@ -234,8 +264,14 @@ fun LiquidGlassNavBar(
                 modifier = Modifier
                     .fillMaxSize()
                     .drawWithContent {
-                        barContentLayer.record { this@drawWithContent.drawContent() }
-                        drawLayer(barContentLayer)
+                        // A stationary lens is just a highlight. Don't replay the page,
+                        // blur and all four labels a second time on each scroll frame.
+                        if (lensEffect != null) {
+                            barContentLayer.record { this@drawWithContent.drawContent() }
+                            drawLayer(barContentLayer)
+                        } else {
+                            drawContent()
+                        }
                     }
                     .clip(CircleShape),
             ) {
@@ -243,18 +279,9 @@ fun LiquidGlassNavBar(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer {
-                            if (size.width > 0f && size.height > 0f) {
-                                renderEffect = buildOuterGlassRenderEffect(
-                                    shader = outerShader,
-                                    width = size.width,
-                                    height = size.height,
-                                    dark = dark,
-                                    blurRadiusPx = with(density) { (if (dark) 14.dp else 11.dp).toPx() },
-                                )
-                            }
-                        }
+                        .graphicsLayer { renderEffect = backdropEffect }
                         .drawBehind {
+                            if (backdropEffect == null) return@drawBehind
                             val relX = barOriginInRoot.x - backdropOriginInRoot.x
                             val relY = barOriginInRoot.y - backdropOriginInRoot.y
                             translate(left = -relX, top = -relY) {
@@ -264,16 +291,16 @@ fun LiquidGlassNavBar(
                 )
 
                 // API 31-32 降级玻璃底色（API 33+ 由 AGSL 负责主着色，这里只补极淡过渡层）
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                if (outerEffect == null) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(
                                 Brush.verticalGradient(
                                     if (dark) {
-                                        listOf(Color(0xC8142033), Color(0xB40B121F))
+                                        listOf(Color(0xF2142033), Color(0xE80B121F))
                                     } else {
-                                        listOf(Color(0xCCFFFFFF), Color(0xB4EEF3FA))
+                                        listOf(Color(0xF7FFFFFF), Color(0xEBEEF3FA))
                                     },
                                 ),
                             ),
@@ -292,13 +319,65 @@ fun LiquidGlassNavBar(
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
+                        .selectableGroup()
+                        .pointerInput(items.size, barWidthPx, barHeightPx, innerPadPx, rtl, clampedSelected, touchSlop) {
+                            // Intercept drags before selectable receives the up event. Leave
+                            // normal taps, accessibility and keyboard actions to selectable.
+                            awaitEachGesture {
+                                val down = awaitFirstDown(pass = PointerEventPass.Initial)
+                                var gesture = TabGesture.Tap
+                                try {
+                                    if (abs(down.position.x - targetCenterX) <= slotWidthPx / 2f) {
+                                        dragCenterX = targetCenterX
+                                        hoveredIndex = clampedSelected
+                                        isDragging = true
+                                    }
+                                    while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                        val change = event.changes.singleOrNull()
+                                        val position = change?.position ?: down.position
+                                        val delta = position - down.position
+                                        gesture = gesture.advance(
+                                            delta.x, delta.y, touchSlop,
+                                            inside = position.y in -touchSlop..(barHeightPx + touchSlop) &&
+                                                position.x in -touchSlop..(barWidthPx + touchSlop),
+                                            exclusive = change != null && change.id == down.id && !change.isConsumed,
+                                        )
+                                        if (gesture == TabGesture.Cancel || change == null) {
+                                            isDragging = false
+                                            event.changes.forEach { it.consume() }
+                                            if (event.changes.none { it.pressed }) break
+                                            continue
+                                        }
+                                        if (gesture == TabGesture.Drag) {
+                                            change.consume()
+                                            val end = innerPadPx + slotWidthPx / 2f
+                                            dragCenterX = change.position.x.coerceIn(end, barWidthPx - end)
+                                            isDragging = true
+                                            val slot = ((dragCenterX - innerPadPx) / slotWidthPx).toInt()
+                                            val next = logicalTab(slot, items.size, rtl)
+                                            if (next != hoveredIndex) {
+                                                hoveredIndex = next
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+                                            if (!change.pressed && next != clampedSelected) onSelect(next)
+                                        }
+                                        if (!change.pressed) break
+                                    }
+                                } finally {
+                                    isDragging = false
+                                    hoveredIndex = clampedSelected
+                                }
+                            }
+                        }
                         .padding(horizontal = innerPadDp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     items.forEachIndexed { index, item ->
                         val isHighlighted = index == activeTabIndex
+                        var focused by remember { mutableStateOf(false) }
                         val tint by animateColorAsState(
-                            targetValue = if (isHighlighted) accent else TextSecondary,
+                            targetValue = if (isHighlighted) accent else inactive,
                             animationSpec = tween(durationMillis = 150),
                             label = "liquid-glass-tint-$index",
                         )
@@ -312,16 +391,27 @@ fun LiquidGlassNavBar(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
-                                .semantics {
-                                    role = Role.Tab
-                                    selected = index == clampedSelected
-                                },
+                                .onFocusChanged { focused = it.isFocused }
+                                .then(if (focused) Modifier.border(1.dp, accent, CircleShape) else Modifier)
+                                .selectable(
+                                    selected = index == clampedSelected,
+                                    // 触摸反馈由玻璃胶囊绘制，避免整格矩形波纹被透镜一起采样。
+                                    interactionSource = null,
+                                    indication = null,
+                                    role = Role.Tab,
+                                    onClick = {
+                                        if (index != clampedSelected) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onSelect(index)
+                                        }
+                                    },
+                                ),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center,
                         ) {
                             Icon(
                                 imageVector = item.icon,
-                                contentDescription = item.label,
+                                contentDescription = null,
                                 tint = tint,
                                 modifier = Modifier
                                     .size(20.dp)
@@ -347,16 +437,14 @@ fun LiquidGlassNavBar(
                 }
             }
 
-            // 3. 顶层可拖动液态玻璃凸透镜（实时折射下方背景 + 经过的图标文字；拖动时上下略高于底栏）
-            val lensScaleX = 1f + 0.12f * dragProgress
-            val lensScaleY = 1f + 0.36f * dragProgress
-            val baseLensWidthDp = slotWidthDp
-            val baseLensHeightDp = 46.dp
-            val lensWidthDp = baseLensWidthDp * lensScaleX
-            val lensHeightDp = baseLensHeightDp * lensScaleY
-            val lensWidthPx = with(density) { lensWidthDp.toPx() }
-            val lensHeightPx = with(density) { lensHeightDp.toPx() }
-            val lensLeftPx = animatedCenterX - lensWidthPx / 2f
+            // 3. 顶层可拖动液态玻璃凸透镜（实时折射下方背景 + 经过的图标文字）
+            val lensShadow = remember(density) {
+                Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    maskFilter = BlurMaskFilter(with(density) { 12.dp.toPx() }, BlurMaskFilter.Blur.NORMAL)
+                }
+            }
+            // Read the animated position during layout and draw, outside composition.
+            fun lensLeftPx() = animatedCenterX - lensWidthPx / 2f
             val lensTopPx = (barHeightPx - lensHeightPx) / 2f
 
             val lensRimBrush = remember(dark, accent, dragProgress) {
@@ -381,23 +469,19 @@ fun LiquidGlassNavBar(
 
             Box(
                 modifier = Modifier
-                    .offset { IntOffset(lensLeftPx.roundToInt(), lensTopPx.roundToInt()) }
+                    .absoluteOffset { IntOffset(lensLeftPx().roundToInt(), lensTopPx.roundToInt()) }
                     .width(lensWidthDp)
                     .height(lensHeightDp)
                     .drawWithCache {
                         if (dragProgress > 0.02f) {
                             val r = size.height / 2f
-                            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                                style = Paint.Style.FILL
-                                color = (if (dark) Color(0x55000000) else Color(0x1E1265E8))
-                                    .copy(alpha = (if (dark) 0.34f else 0.14f) * dragProgress)
-                                    .toArgb()
-                                maskFilter = BlurMaskFilter(12.dp.toPx(), BlurMaskFilter.Blur.NORMAL)
-                            }
+                            lensShadow.color = (if (dark) Color(0x55000000) else Color(0x1E1265E8))
+                                .copy(alpha = (if (dark) 0.34f else 0.14f) * dragProgress)
+                                .toArgb()
                             val rect = RectF(2.dp.toPx(), 4.dp.toPx(), size.width - 2.dp.toPx(), size.height + 4.dp.toPx())
                             onDrawBehind {
                                 drawIntoCanvas { canvas ->
-                                    canvas.nativeCanvas.drawRoundRect(rect, r, r, p)
+                                    canvas.nativeCanvas.drawRoundRect(rect, r, r, lensShadow)
                                 }
                             }
                         } else {
@@ -405,35 +489,21 @@ fun LiquidGlassNavBar(
                         }
                     }
                     .clip(CircleShape)
-                    .graphicsLayer {
-                        if (size.width > 0f && size.height > 0f) {
-                            renderEffect = buildLensGlassRenderEffect(
-                                shader = lensShader,
-                                width = size.width,
-                                height = size.height,
-                                dark = dark,
-                                dragProgress = dragProgress,
-                            )
-                        }
-                    }
+                    .graphicsLayer { renderEffect = lensEffect }
                     .drawBehind {
-                        // 先画底层真实页面，再叠画底栏内容：透镜上下探出底栏边缘的区域也能无缝折射页面
-                        val lensInBackdropX = (barOriginInRoot.x - backdropOriginInRoot.x) + lensLeftPx
-                        val lensInBackdropY = (barOriginInRoot.y - backdropOriginInRoot.y) + lensTopPx
-                        translate(left = -lensInBackdropX, top = -lensInBackdropY) {
-                            drawLayer(backdropLayer)
-                        }
-                        translate(left = -lensLeftPx, top = -lensTopPx) {
+                        // 把底栏内容（含折射背景和 4 个 Tab 图标）1:1 对齐透镜位置，交给 AGSL 做凸透镜折射
+                        if (lensEffect == null) return@drawBehind
+                        translate(left = -lensLeftPx(), top = -lensTopPx) {
                             drawLayer(barContentLayer)
                         }
                     }
                     .then(
-                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                        if (lensEffect == null) {
                             Modifier.background(
                                 if (dark) {
-                                    accent.copy(alpha = 0.18f + 0.08f * dragProgress)
+                                    accent.copy(alpha = 0.12f + 0.08f * dragProgress)
                                 } else {
-                                    Color(0xFF1265E8).copy(alpha = 0.12f + 0.06f * dragProgress)
+                                    Color(0xFF1265E8).copy(alpha = 0.08f + 0.06f * dragProgress)
                                 },
                             )
                         } else {
@@ -442,127 +512,28 @@ fun LiquidGlassNavBar(
                     )
                     .border(1.1.dp, lensRimBrush, CircleShape),
             )
-
-            // 4. 手势交互层：同时支持点击切换和按住横向拖动透镜（带触觉反馈与阻尼限位）
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(items.size, barWidthPx, clampedSelected) {
-                        val minCenter = innerPadPx + slotWidthPx * 0.5f
-                        val maxCenter = barWidthPx - innerPadPx - slotWidthPx * 0.5f
-
-                        fun indexForX(x: Float): Int =
-                            (((x - innerPadPx) / slotWidthPx).toInt()).coerceIn(0, items.lastIndex)
-
-                        fun clampCenter(x: Float): Float = x.coerceIn(minCenter, maxCenter)
-
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
-                            val downX = down.position.x
-                            val downIndex = indexForX(downX)
-                            var moved = false
-                            var lastX = downX
-
-                            // 按在当前选中透镜上时立刻进入隆起态，手感更贴近 iOS 26
-                            if (downIndex == clampedSelected) {
-                                isDragging = true
-                                dragCenterX = clampCenter(downX)
-                                hoveredIndex = downIndex
-                            }
-
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                if (!change.pressed) {
-                                    val finalIndex = indexForX(lastX)
-                                    isDragging = false
-                                    if (finalIndex != clampedSelected) {
-                                        if (!moved) {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        }
-                                        onSelect(finalIndex)
-                                    }
-                                    break
-                                }
-                                lastX = change.position.x
-                                if (!moved && abs(lastX - downX) > touchSlop * 0.5f) {
-                                    moved = true
-                                    isDragging = true
-                                }
-                                if (isDragging) {
-                                    change.consume()
-                                    dragCenterX = clampCenter(lastX)
-                                    val nextHover = indexForX(dragCenterX)
-                                    if (nextHover != hoveredIndex) {
-                                        hoveredIndex = nextHover
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    }
-                                }
-                            }
-                        }
-                    },
-            )
         }
     }
 }
 
-private fun buildOuterGlassRenderEffect(
-    shader: RuntimeShader?,
-    width: Float,
-    height: Float,
-    dark: Boolean,
-    blurRadiusPx: Float,
-): androidx.compose.ui.graphics.RenderEffect? {
-    val blur = AndroidRenderEffect.createBlurEffect(
-        blurRadiusPx,
-        blurRadiusPx,
-        Shader.TileMode.CLAMP,
-    )
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shader != null) {
-        return createOuterShaderEffect(shader, blur, width, height, dark)
+@RequiresApi(33)
+private class NavShaders {
+    private val outer = RuntimeShader(OUTER_LIQUID_GLASS_AGSL)
+    private val lens = RuntimeShader(LENS_LIQUID_GLASS_AGSL)
+
+    fun outer(blur: AndroidRenderEffect, width: Float, height: Float, dark: Boolean): androidx.compose.ui.graphics.RenderEffect {
+        outer.setFloatUniform("resolution", width, height)
+        outer.setFloatUniform("darkMode", if (dark) 1f else 0f)
+        val effect = AndroidRenderEffect.createRuntimeShaderEffect(outer, "content")
+        return AndroidRenderEffect.createChainEffect(effect, blur).asComposeRenderEffect()
     }
-    return blur.asComposeRenderEffect()
-}
 
-@RequiresApi(Build.VERSION_CODES.TIRAMISU)
-private fun createOuterShaderEffect(
-    shader: RuntimeShader,
-    blur: AndroidRenderEffect,
-    width: Float,
-    height: Float,
-    dark: Boolean,
-): androidx.compose.ui.graphics.RenderEffect {
-    shader.setFloatUniform("resolution", width, height)
-    shader.setFloatUniform("darkMode", if (dark) 1f else 0f)
-    val refraction = AndroidRenderEffect.createRuntimeShaderEffect(shader, "content")
-    return AndroidRenderEffect.createChainEffect(refraction, blur).asComposeRenderEffect()
-}
-
-private fun buildLensGlassRenderEffect(
-    shader: RuntimeShader?,
-    width: Float,
-    height: Float,
-    dark: Boolean,
-    dragProgress: Float,
-): androidx.compose.ui.graphics.RenderEffect? {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shader != null) {
-        return createLensShaderEffect(shader, width, height, dark, dragProgress)
+    fun lens(width: Float, height: Float, dark: Boolean, progress: Float): androidx.compose.ui.graphics.RenderEffect {
+        lens.setFloatUniform("resolution", width, height)
+        lens.setFloatUniform("darkMode", if (dark) 1f else 0f)
+        lens.setFloatUniform("dragProgress", progress)
+        return AndroidRenderEffect.createRuntimeShaderEffect(lens, "content").asComposeRenderEffect()
     }
-    return null
-}
-
-@RequiresApi(Build.VERSION_CODES.TIRAMISU)
-private fun createLensShaderEffect(
-    shader: RuntimeShader,
-    width: Float,
-    height: Float,
-    dark: Boolean,
-    dragProgress: Float,
-): androidx.compose.ui.graphics.RenderEffect {
-    shader.setFloatUniform("resolution", width, height)
-    shader.setFloatUniform("darkMode", if (dark) 1f else 0f)
-    shader.setFloatUniform("dragProgress", dragProgress)
-    return AndroidRenderEffect.createRuntimeShaderEffect(shader, "content").asComposeRenderEffect()
 }
 
 /**
@@ -613,11 +584,11 @@ half4 main(float2 fragCoord) {
 
     // 通透液态玻璃染色
     half3 tint = mix(half3(0.97, 0.985, 1.0), half3(0.07, 0.11, 0.18), half(darkMode));
-    half tintAlpha = mix(half(0.46), half(0.56), half(darkMode));
+    half tintAlpha = mix(half(0.72), half(0.82), half(darkMode));
     half3 color = mix(refracted, tint, tintAlpha);
 
     // 上半弧曲面高光 + 菲涅尔亮边
-    float topHighlight = smoothstep(0.0, -radius * 0.95, p.y) * mix(0.24, 0.10, darkMode);
+    float topHighlight = smoothstep(0.0, radius * 0.95, -p.y) * mix(0.24, 0.10, darkMode);
     float fresnel = pow(edgeFactor, 3.0) * mix(0.32, 0.22, darkMode);
     color += half3(topHighlight + fresnel);
 
@@ -684,7 +655,7 @@ half4 main(float2 fragCoord) {
     color = mix(color, tint, tintAlpha);
 
     // 顶部水滴高光弧 + 边缘菲涅尔亮光
-    float topArc = smoothstep(0.0, -radius * 0.88, p.y) * mix(0.16, 0.28, dragProgress) * mix(1.0, 0.55, darkMode);
+    float topArc = smoothstep(0.0, radius * 0.88, -p.y) * mix(0.16, 0.28, dragProgress) * mix(1.0, 0.55, darkMode);
     float rimGlow = pow(edgeFactor, 2.6) * mix(0.22, 0.42, dragProgress) * mix(1.0, 0.72, darkMode);
     color += half3(topArc + rimGlow);
 

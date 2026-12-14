@@ -163,14 +163,19 @@ fun StatusHeroCard(
                     onCheckedChange = onToggleAutoConnect,
                     enabled = autoConnectToggleEnabled,
                     colors = IconButtonDefaults.iconToggleButtonColors(
-                        containerColor = StrokeGlass.copy(alpha = 0.35f),
+                        containerColor = Color.Transparent,
                         contentColor = TextSecondary,
-                        checkedContainerColor = ElectricCyan.copy(alpha = 0.16f),
+                        checkedContainerColor = Color.Transparent,
                         checkedContentColor = ElectricCyan,
                     ),
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .size(48.dp)
+                        .liquidSurface(
+                            24.dp,
+                            if (autoConnectEnabled) ElectricCyan.copy(alpha = 0.14f) else StrokeGlass.copy(alpha = 0.35f),
+                            if (autoConnectEnabled) ElectricCyan.copy(alpha = 0.56f) else StrokeGlass,
+                        )
                         .semantics { stateDescription = toggleState },
                 ) {
                     Icon(Icons.Rounded.Autorenew,
@@ -228,7 +233,10 @@ private fun HeroHeadlineText(
 ) {
     val context = LocalContext.current
     val pauseRemaining = io.github.hypercar.session.HyperCarRepo.automaticPauseRemaining
-    val paused = autoConnectEnabled && pauseRemaining > 0
+    val manuallyPaused = autoConnectEnabled && remember(io.github.hypercar.settings.SettingsRevision.value) {
+        io.github.hypercar.settings.SettingsStore.standbyPaused
+    }
+    val paused = manuallyPaused || (autoConnectEnabled && pauseRemaining > 0)
     Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         when (link) {
             is LinkState.Idle -> {
@@ -238,7 +246,8 @@ private fun HeroHeadlineText(
                     color = TextPrimary,
                 )
                 Text(
-                    text = idleHint ?: if (paused) stringResource(R.string.phone_auto_connect_pause_remaining, (pauseRemaining + 59_999) / 60_000)
+                    text = idleHint ?: if (manuallyPaused) stringResource(R.string.notification_standby_paused)
+                        else if (paused) stringResource(R.string.phone_auto_connect_pause_remaining, (pauseRemaining + 59_999) / 60_000)
                         else if (autoConnectEnabled) stringResource(R.string.phone_automatic_listening_hint) else stringResource(R.string.phone_manual_connection_hint),
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary,

@@ -5,6 +5,7 @@ import android.provider.Settings
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import io.github.hypercar.ui.components.LocalFloatingNavBarClearance
 import io.github.hypercar.R
 import io.github.hypercar.core.localizedStatus
 import androidx.compose.foundation.rememberScrollState
@@ -24,6 +25,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +43,8 @@ import io.github.hypercar.core.LinkState
 import io.github.hypercar.core.SessionSnapshot
 import io.github.hypercar.headunit.displayText
 import io.github.hypercar.headunit.HeadUnitProfiles
+import io.github.hypercar.headunit.ReceiverCompatibility
+import io.github.hypercar.iap2.Iap2Peer
 import io.github.hypercar.perm.PermGroup
 import io.github.hypercar.perm.PermissionSummary
 import io.github.hypercar.settings.SettingsStore
@@ -174,7 +178,7 @@ fun HomeScreen(
                         onOpenShizuku = onOpenShizukuSettings,
                         degradedHint = degradedChipHint(snapshot, startup),
                     )
-                    Spacer(modifier = Modifier.height(io.github.hypercar.ui.components.LocalFloatingNavBarClearance.current))
+                    Spacer(modifier = Modifier.height(LocalFloatingNavBarClearance.current))
                 }
                 Column(
                     modifier = Modifier
@@ -189,7 +193,7 @@ fun HomeScreen(
                             ?: io.github.hypercar.core.PipelineDiagnostics())
                     }
                     FirstConnectGuideCard(startup, snapshot, pairingGuideExpanded) { pairingGuideExpanded = !pairingGuideExpanded }
-                    Spacer(modifier = Modifier.height(io.github.hypercar.ui.components.LocalFloatingNavBarClearance.current))
+                    Spacer(modifier = Modifier.height(LocalFloatingNavBarClearance.current))
                 }
             }
         } else {
@@ -230,7 +234,7 @@ fun HomeScreen(
                 }
                 FirstConnectGuideCard(startup, snapshot, pairingGuideExpanded) { pairingGuideExpanded = !pairingGuideExpanded }
 
-                Spacer(modifier = Modifier.height(8.dp + io.github.hypercar.ui.components.LocalFloatingNavBarClearance.current))
+                Spacer(modifier = Modifier.height(8.dp + LocalFloatingNavBarClearance.current))
             }
         }
     }
@@ -392,6 +396,14 @@ private fun FirstConnectGuideCard(startup: StartupReadiness, snapshot: SessionSn
             }
         }
         Spacer(modifier = Modifier.height(8.dp))
+        val identified by Iap2Peer.identifiedModel.collectAsState()
+        val target = remember(revision) { SettingsStore.targetCarMac }
+        val model = identified?.takeIf { target.isNullOrBlank() || it.peer.equals(target, true) }
+        if (ReceiverCompatibility.suggestBmwId6(headUnit?.id, model?.name)) {
+            Text(stringResource(R.string.phone_bmw_nbt_profile_hint),
+                style = MaterialTheme.typography.bodySmall, color = AmberWarning)
+            Spacer(modifier = Modifier.height(8.dp))
+        }
         key(revision) { PhoneVideoPerformance(startup.source, snapshot, headUnit?.protocolProfileId) }
         if (connected) return@GlassPanel
         Spacer(modifier = Modifier.height(4.dp))

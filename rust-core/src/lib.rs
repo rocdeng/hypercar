@@ -12,6 +12,7 @@ mod airplay;
 mod nbt;
 mod negotiation_cleanup;
 mod audio_out;
+mod audio_formats;
 mod audio_diagnostics;
 mod audio_levels;
 mod nav_media_diagnostics;
@@ -195,6 +196,7 @@ struct EngineHandle {
     abort: tokio::task::AbortHandle,
     /// 自绘界面投喂给引擎的视频帧 / 音频 PCM（nativePushVideoFrame / nativePushAudioPcm）
     source_tx: mpsc::UnboundedSender<engine::SourceEvent>,
+    ringtone: tokio::sync::watch::Sender<i64>,
     carwith_source: bool,
     carwith_source_owner: Option<u64>,
     /// 手机实际编码尺寸（触摸坐标目标）。与 /info 的 encoder_size 分开。
@@ -704,7 +706,7 @@ fn call_listener(method: &str, f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::err
         return;
     }
     // Engine state without an owner must never terminate whichever session happens to be current.
-    if matches!(method, "onState" | "onReceiverAudioTake") { return; }
+    if matches!(method, "onState" | "onReceiverAudioTake" | "onM2ProAudio") { return; }
     let guard = LISTENER.read();
     let Some(global) = guard.as_ref() else { return };
     let _ = with_env(|env| f(env, global.as_obj()));
@@ -802,6 +804,18 @@ impl SocketProvider for JniSocketProvider {
         let bound = env.call_method(self.obj.as_obj(), "bindTimingFd", "(I)Z", &[socket.as_raw_fd().into()])
             .and_then(|value| value.z()).map_err(std::io::Error::other)?;
         if bound { Ok(()) } else { Err(std::io::Error::other("session Wi-Fi bind failed")) }
+    }
+
+    fn pairing_recovery_pending(&self) -> bool {
+        let Ok(mut env) = self.vm.attach_current_thread_as_daemon() else { return false };
+        env.call_method(self.obj.as_obj(), "pairingRecoveryPending", "()Z", &[])
+            .and_then(|value| value.z()).unwrap_or(false)
+    }
+
+    fn pairing_recovery_allowed(&self, begin: bool, wifi_id: u64) -> bool {
+        let Ok(mut env) = self.vm.attach_current_thread_as_daemon() else { return false };
+        env.call_method(self.obj.as_obj(), "pairingRecoveryAllowed", "(ZJ)Z", &[jni::objects::JValue::Bool(begin as u8), (wifi_id as i64).into()])
+            .and_then(|value| value.z()).unwrap_or(false)
     }
 
     fn open_tcp(&self, host: &str, port: u16, timeout_ms: u32) -> Option<TcpStream> {
@@ -1084,6 +1098,8 @@ fn native_start_impl(
     });
 
     let (source_tx, source_rx) = mpsc::unbounded_channel::<engine::SourceEvent>();
+    // A stop supersedes pending starts, even when the video source queue is backed up.
+    let (ringtone, ring_state) = tokio::sync::watch::channel(0i64);
     let carwith_source = cfg.carlife_source;
     let carwith_source_owner = carwith_source.then_some(cfg.carwith_source_owner);
     let carwith_touch_source = cfg.carlife_source.then(|| source_tx.clone());
@@ -1131,6 +1147,7 @@ fn native_start_impl(
             key_tx_engine,
             key_rx,
             source_rx,
+            ring_state,
             stop_run,
             touch_size_engine,
             engine_pipeline,
@@ -1156,6 +1173,7 @@ fn native_start_impl(
     // 发送端留在句柄里（触摸/按键通道 P1 起接给自绘 UI）
     // 发送端留在句柄里，供 nativePushVideoFrame / nativePushAudioPcm 投喂数据
     *ENGINE.lock() = Some(EngineHandle {
+        ringtone,
         receiver_audio_generation,
         voice_input,
         shutdown,
@@ -1422,6 +1440,18 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeRequest
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSetCarRingtone(
+    _env: JNIEnv, _class: JClass, state: jlong,
+) -> jboolean {
+    ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested()
+        && h.ringtone.send_if_modified(|old| {
+            if *old == state { return false; }
+            *old = state;
+            true
+        })) as jboolean
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeNotifyMediaPlayback(
     _env: JNIEnv, _class: JClass, playing: jboolean,
 ) -> jboolean {
@@ -1484,6 +1514,17 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendVoi
         h.voice_input.send(token as u64, action, wifi_iap2 != JNI_FALSE)) {
         JNI_TRUE
     } else { JNI_FALSE }
+}
+
+pub(crate) fn emit_m2pro_audio(tts: bool, rate: u32, channels: u8, pcm: &[u8]) {
+    use jni::objects::JValue;
+    call_listener("onM2ProAudio", |env, obj| env.with_local_frame(2, |env| {
+        let data = env.byte_array_from_slice(pcm)?;
+        env.call_method(obj, "onM2ProAudio", "(ZII[B)V", &[
+            JValue::Bool(tts.into()), JValue::Int(rate as i32), JValue::Int(channels.into()),
+            JValue::Object(&data),
+        ]).map(|_| ())
+    }));
 }
 
 /// Authenticated, decoded self-rendered microphone PCM; never written to logs or disk.

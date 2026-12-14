@@ -136,10 +136,13 @@ object SettingsStore {
             SettingsRevision.bump()
         }
 
-    /** Manual-stop cooldown; one atomic preference retains the deadline across process restarts. */
+    /** Either the manual-stop deadline or an explicit notification pause, persisted across restarts. */
     var automaticPause: String
         get() = p().getString("automatic_connection_pause", "").orEmpty()
         set(value) = p().edit().putString("automatic_connection_pause", value).apply()
+
+    val standbyPaused: Boolean
+        get() = automaticPause == io.github.hypercar.session.AutomaticConnectionPause.UNTIL_RESUMED
 
     /** 默认开启，启动条件满足后开始监听。 */
     var autoConnect: Boolean
@@ -436,6 +439,19 @@ object SettingsStore {
     val carWithMode: Boolean get() = carSource == "carwith"
     val systemCarLifeMode: Boolean get() = carSource == "system_carlife"
     val carLifeMode: Boolean get() = io.github.hypercar.session.CarLifeSourcePolicy.isGateway(carSource)
+
+    var carRingtone: Boolean
+        get() = p().getBoolean("car_ringtone", true)
+        set(value) = p().edit().putBoolean("car_ringtone", value).apply()
+
+    // Existing CarWith/Car+ users keep automatic map output. System CarLife+ is opt-in.
+    var carWithInstrumentMap: Boolean
+        get() = p().getBoolean("carwith_instrument_map", true)
+        set(value) = p().edit().putBoolean("carwith_instrument_map", value).apply()
+
+    var systemCarLifeInstrumentMap: Boolean
+        get() = p().getBoolean("system_carlife_instrument_map", false)
+        set(value) = p().edit().putBoolean("system_carlife_instrument_map", value).apply()
 
     var systemCarLifeCallAudio: Boolean
         get() = p().getBoolean("system_carlife_call_audio", false)
