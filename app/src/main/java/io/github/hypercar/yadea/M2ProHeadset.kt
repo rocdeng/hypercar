@@ -3,6 +3,7 @@ package io.github.hypercar.yadea
 import android.media.AudioAttributes as Attr
 import android.media.AudioDeviceInfo as Device
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.os.Build
 import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.headunit.ReceiverCompatibility
@@ -114,6 +115,48 @@ internal class M2ProHeadset(private val receiver: String?, private val log: (Str
 
     fun reportTrack(tts: Boolean, confirmed: Boolean) {
         log("M2PRO: headset AudioTrack tts=$tts routedToHeadset=$confirmed")
+    }
+
+    class SystemAudio(val volume: Int?, val max: Int?, val muted: Boolean?, val active: Boolean?, val mode: Int?)
+
+    fun reportSystem(source: Binding, ageMs: Long, state: SystemAudio) {
+        if (source !== binding || !watching(source.watch) || ageMs !in 0L..1_000L) return
+        // isMusicActive is system-wide. It cannot tell us who holds audio focus.
+        log("M2PRO: headset system volume=${state.volume ?: "unknown"}/${state.max ?: "unknown"} " +
+            "muted=${state.muted ?: "unknown"} musicActive=${state.active ?: "unknown"} " +
+            "mode=${state.mode ?: "unknown"} focus=unknown")
+    }
+
+    data class Playback(val head: Long, val submitted: Long, val buffer: Int, val capacity: Int, val underruns: Int)
+
+    fun reportLevels(tts: Boolean, route: Int?, playState: Int?, window: M2ProHeadsetLevels.Window,
+                     playback: Playback? = null) {
+        val device = when (route) {
+            Device.TYPE_BLUETOOTH_A2DP -> "A2DP"
+            Device.TYPE_BLE_HEADSET -> "BLE_HEADSET"
+            Device.TYPE_HEARING_AID -> "HEARING_AID"
+            else -> "unknown"
+        }
+        val track = when (playState) {
+            AudioTrack.PLAYSTATE_PLAYING -> "playing"
+            AudioTrack.PLAYSTATE_PAUSED -> "paused"
+            AudioTrack.PLAYSTATE_STOPPED -> "stopped"
+            else -> "unknown"
+        }
+        fun describe(key: String, level: M2ProHeadsetLevels.Level): String {
+            val rms = level.rmsDbfs?.let { kotlin.math.round(it * 10.0) / 10.0 }
+                ?: if (level.samples == 0L) "none" else "-inf"
+            return "${key}Samples=${level.samples} ${key}Peak=${level.peak} ${key}RmsDbfs=$rms " +
+                "${key}MatchedBlocks=${level.matchedBlocks}/${level.activeBlocks} " +
+                "${key}RepeatMs=${level.longestRun * 20} ${key}LagMs=${level.lagBlocks * 20}"
+        }
+        log("M2PRO: headset lane=${if (tts) "TTS" else "MEDIA"} route=$device track=$track " +
+            "windowMs=${window.windowMs} inputStage=dequeued " +
+            "${describe("input", window.input)} ${describe("written", window.written)}" +
+            (playback?.run {
+                " headFrames=$head submittedFrames=$submitted pendingFrames=${(submitted - head).coerceAtLeast(0)}" +
+                    " bufferFrames=$buffer capacityFrames=$capacity underruns=$underruns"
+            } ?: " headFrames=unknown"))
     }
 
     private fun headsetType(type: Int?) =

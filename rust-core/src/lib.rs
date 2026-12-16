@@ -373,9 +373,20 @@ pub(crate) fn emit_force_keyframe() {
     let routed = ENGINE.lock().as_ref().map(|h| h.carwith_source &&
         h.source_tx.send(engine::SourceEvent::RequestCarWithKeyFrame).is_ok()).unwrap_or(false);
     if routed { return; }
+    emit_local_keyframe();
+}
+
+pub(crate) fn emit_local_keyframe() {
     call_listener("onForceKeyFrame", |env, obj| {
         env.call_method(obj, "onForceKeyFrame", "()V", &[])
             .map(|_| ())
+    });
+}
+
+pub(crate) fn emit_carlife_media(json: &str) {
+    call_listener("onCarLifeMedia", |env, obj| {
+        let data = env.new_string(json)?;
+        env.call_method(obj, "onCarLifeMedia", "(Ljava/lang/String;)V", &[(&data).into()]).map(|_| ())
     });
 }
 
@@ -406,13 +417,15 @@ pub(crate) fn emit_iap2_start(id: u64, device: &str, device_name: &str, profile_
     });
 }
 
-pub(crate) fn emit_iap2_ingress(id: u64, ticket: u64, written_syn_ack: u64, received_at_ms: u64, bytes: &[u8], event: bool) -> bool {
+pub(crate) fn emit_iap2_ingress(id: u64, ticket: u64, written_syn_ack: u64, received_at_ms: u64, bytes: &[u8],
+                               event: bool, standalone: bool, reply_generation: Option<u64>) -> bool {
     let mut accepted = false;
     call_listener("onIap2Ingress", |env, obj| {
         let data = env.byte_array_from_slice(bytes)?;
-        accepted = env.call_method(obj, "onIap2Ingress", "(JJ[BJJZ)Z",
+        accepted = env.call_method(obj, "onIap2Ingress", "(JJ[BJJZZJ)Z",
             &[(id as jlong).into(), (ticket as jlong).into(), (&data).into(), (written_syn_ack as jlong).into(),
-              (received_at_ms as jlong).into(), (event as jboolean).into()])?.z()?;
+              (received_at_ms as jlong).into(), (event as jboolean).into(), (standalone as jboolean).into(),
+              reply_generation.map_or(-1, |generation| generation as jlong).into()])?.z()?;
         Ok(())
     });
     accepted
@@ -706,7 +719,7 @@ fn call_listener(method: &str, f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::err
         return;
     }
     // Engine state without an owner must never terminate whichever session happens to be current.
-    if matches!(method, "onState" | "onReceiverAudioTake" | "onM2ProAudio") { return; }
+    if matches!(method, "onState" | "onReceiverAudioTake" | "onM2ProAudio" | "onCarLifeMedia") { return; }
     let guard = LISTENER.read();
     let Some(global) = guard.as_ref() else { return };
     let _ = with_env(|env| f(env, global.as_obj()));
@@ -809,6 +822,12 @@ impl SocketProvider for JniSocketProvider {
     fn pairing_recovery_pending(&self) -> bool {
         let Ok(mut env) = self.vm.attach_current_thread_as_daemon() else { return false };
         env.call_method(self.obj.as_obj(), "pairingRecoveryPending", "()Z", &[])
+            .and_then(|value| value.z()).unwrap_or(false)
+    }
+
+    fn pairing_recovery_bluetooth(&self) -> bool {
+        let Ok(mut env) = self.vm.attach_current_thread_as_daemon() else { return false };
+        env.call_method(self.obj.as_obj(), "pairingRecoveryBluetooth", "()Z", &[])
             .and_then(|value| value.z()).unwrap_or(false)
     }
 
@@ -1234,6 +1253,8 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushVid
     data: JByteArray,
     pts_us: jlong,
 ) {
+    // The legacy input accepts relative PTS. Only its JNI arrival is on our clock.
+    let entered = tokio::time::Instant::now();
     let Ok(len) = env.get_array_length(&data) else {
         return;
     };
@@ -1246,9 +1267,13 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushVid
     }
     let bytes: Vec<u8> = buf.into_iter().map(|b| b as u8).collect();
     if let Some(handle) = ENGINE.lock().as_ref() {
-        let _ = handle.source_tx.send(engine::SourceEvent::VideoFrame {
+        let _ = handle.source_tx.send(engine::SourceEvent::VideoFrameTagged {
             pts_us: pts_us.max(0) as u64,
             data: bytes,
+            codec: video_format::VideoCodec::H264,
+            origin: video_format::FrameOrigin::Live,
+            projection_trace: 0,
+            source_at: Some(entered),
         });
     }
 }
@@ -1266,12 +1291,23 @@ fn self_rendered_video_rejects_retired_and_unbound_sources() {
     assert!(!owns_self_rendered_video(0, 0, false));
 }
 
+// SpikeCaster uses Android Surface timestamps (CLOCK_MONOTONIC). A pre-return
+// picture may leave MediaCodec after the grant. Never let a missing or future
+// timestamp move the frame past its JNI arrival, and keep the wire PTS intact.
+fn surface_frame_time(entered: tokio::time::Instant, mono_ns: u64, pts_us: jlong) -> tokio::time::Instant {
+    if pts_us <= 0 { return entered; }
+    let age = mono_ns.saturating_sub((pts_us as u64).saturating_mul(1_000));
+    entered.checked_sub(std::time::Duration::from_nanos(age)).unwrap_or(entered)
+}
+
 /// Codec-tagged Annex B from the self-rendered screen: 0=H.264, 1=HEVC.
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushVideoFrameWithCodec(
     env: JNIEnv, _class: JClass, data: JByteArray, pts_us: jlong, codec: jint,
     trace_id: jlong, source_token: jlong,
 ) {
+    let entered = tokio::time::Instant::now();
+    let source_at = surface_frame_time(entered, timing::monotonic_nanos(), pts_us);
     let Some(codec) = video_format::VideoCodec::from_id(codec) else { return; };
     let Ok(bytes) = env.convert_byte_array(&data) else { return; };
     if bytes.is_empty() { return; }
@@ -1284,6 +1320,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativePushVid
             codec,
             origin: video_format::FrameOrigin::Live,
             projection_trace: trace_id.max(0) as u64,
+            source_at: Some(source_at),
         });
     }
 }

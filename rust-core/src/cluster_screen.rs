@@ -1,6 +1,6 @@
 //! Receiver-requested instrument map. The source, socket, cipher and cancellation belong to type 111.
 use crate::{
-    airplay::{self, uuid_text},
+    airplay::{self, display_kind, display_uuid, uuid_text},
     bplist::{self, Value},
     screen::{InstrumentFirstWriteTimeout, ScreenCipher, ScreenSender},
     screen_session::{setup_stream, ScreenSession},
@@ -25,6 +25,7 @@ const PROBE_HANDOFF_GRACE: Duration = Duration::from_millis(50);
 const BMW_FIRST_IDR_RECOVERY_WAIT: Duration = Duration::from_secs(15);
 const GENERIC_FIRST_IDR_WINDOW: Duration = Duration::from_secs(3);
 const GUIDANCE_POLL: Duration = Duration::from_millis(125);
+const CARWITH_REBIND_WINDOW: Duration = Duration::from_secs(20);
 const MAP_REBIND_WINDOW: Duration = Duration::from_secs(2);
 // Existing allocations only: bounded permission retries, a 12s UserService bind
 // and a fresh window observation. Ordinary display changes keep the short window.
@@ -76,11 +77,9 @@ pub(crate) struct Display {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ViewSafeArea { safe: [i32; 4], background: [i32; 4] }
 
-fn kind(d: &Value) -> Option<i64> { d.get("type")?.as_int() }
-
 fn declares_display(info: &Value, stream_type: i64, id: &str) -> bool {
     info.get("displays").and_then(Value::as_array).is_some_and(|entries| entries.iter().any(|d|
-        kind(d) == Some(stream_type) && uuid_text(d.get("uuid")).is_some_and(|uuid| same_uuid(&uuid, id))))
+        display_kind(d) == Some(stream_type) && display_uuid(d).is_some_and(|uuid| same_uuid(&uuid, id))))
 }
 
 pub(crate) fn declares_diplay_displays(info: &Value) -> bool {
@@ -103,8 +102,8 @@ pub(crate) fn bmw_suggestion_list(info: &Value) -> String {
 pub(crate) fn bmw_initial_urls(info: &Value) -> String {
     fn initial(info: &Value, uuid: &str) -> String {
         let Some(displays) = info.get("displays").and_then(Value::as_array) else { return "displays_unavailable".into(); };
-        let mut panels = displays.iter().filter(|d| kind(d) == Some(111) &&
-            uuid_text(d.get("uuid")).is_some_and(|id| same_uuid(&id, uuid)));
+        let mut panels = displays.iter().filter(|d| display_kind(d) == Some(111) &&
+            display_uuid(d).is_some_and(|id| same_uuid(&id, uuid)));
         let Some(panel) = panels.next() else { return "display_absent".into(); };
         if panels.next().is_some() { return "duplicate_display".into(); }
         let mut urls = panel.as_dict().into_iter().flatten().filter(|(key, _)| key.as_str() == Some("initialURL"));
@@ -134,8 +133,8 @@ impl Display {
 
     fn inspect_candidates(info: &Value, mut inspect: impl FnMut(usize, &Value, Result<&Self, &str>)) -> Vec<Self> {
         let Some(displays) = info.get("displays").and_then(Value::as_array) else { return Vec::new(); };
-        let has_main = displays.iter().any(|d| matches!(kind(d), Some(110 | 0)) && uuid_text(d.get("uuid")).is_some());
-        displays.iter().filter(|d| kind(d) == Some(111)).enumerate().filter_map(|(index, d)| {
+        let has_main = displays.iter().any(|d| matches!(display_kind(d), Some(110 | 0)) && display_uuid(d).is_some());
+        displays.iter().filter(|d| display_kind(d) == Some(111)).enumerate().filter_map(|(index, d)| {
             let candidate = if has_main { Self::parse(info, displays, d) } else { Err("main_display_uuid_unavailable") };
             inspect(index, d, candidate.as_ref().map_err(|reason| *reason));
             candidate.ok()
@@ -143,21 +142,22 @@ impl Display {
     }
 
     fn parse(info: &Value, displays: &[Value], d: &Value) -> Result<Self, &'static str> {
-        let uuid = uuid_text(d.get("uuid")).ok_or("uuid_unavailable")?;
+        let uuid = display_uuid(d).ok_or("uuid_unavailable")?;
         if same_uuid(&uuid, BMW_STAGE_UUID) { return Err("bmw_stage"); }
         if uuid::Uuid::parse_str(&uuid).map_err(|_| "uuid_invalid")?.is_nil() { return Err("uuid_nil"); }
-        if displays.iter().filter(|d| uuid_text(d.get("uuid")).is_some_and(|s| same_uuid(&s, &uuid))).count() != 1 {
+        if displays.iter().filter(|d| display_uuid(d).is_some_and(|s| same_uuid(&s, &uuid))).count() != 1 {
             return Err("uuid_duplicate");
         }
-        let w = d.get("widthPixels").and_then(Value::as_int).ok_or("width_pixels_unavailable")?;
-        let h = d.get("heightPixels").and_then(Value::as_int).ok_or("height_pixels_unavailable")?;
+        let w = airplay::pixel_dimension(d, "widthPixels", "pixelWidth").ok_or("width_pixels_unavailable")?;
+        let h = airplay::pixel_dimension(d, "heightPixels", "pixelHeight").ok_or("height_pixels_unavailable")?;
         if !(64..=16384).contains(&w) || !(48..=16384).contains(&h) { return Err("dimensions_out_of_range"); }
         // The canvas stays constant while the receiver selects another declared viewport.
         let (width, height) = (w as i32, h as i32);
         let rect = |r: &Value| -> Option<[i64; 4]> {
-            let coordinate = |field| match r.get(field) { None => Some(0), Some(v) => v.as_int() };
+            let coordinate = |field| match r.get(field) { None => Some(0), Some(v) => airplay::pixel_value(v) };
             let box_ = [coordinate("originXPixels")?, coordinate("originYPixels")?,
-                r.get("widthPixels")?.as_int()?, r.get("heightPixels")?.as_int()?];
+                airplay::pixel_dimension(r, "widthPixels", "pixelWidth")?,
+                airplay::pixel_dimension(r, "heightPixels", "pixelHeight")?];
             let [x,y,rw,rh] = box_;
             (x >= 0 && y >= 0 && rw > 0 && rh > 0 && rw <= w && rh <= h && x <= w-rw && y <= h-rh).then_some(box_)
         };
@@ -201,11 +201,12 @@ impl Display {
         let suggest_url = info.get("altScreenSuggestUIURLs").and_then(Value::as_array)
             .and_then(|urls| urls.iter().filter_map(Value::as_str).find(|url| map_url_options(url).is_some()))
             .map(str::to_owned);
+        let fps_limit = if same_uuid(&uuid, BMW_IC_UUID) { 5 } else { 2 };
         Ok(Self {
             uuid, width, height, safe: area.safe, background: area.background,
             view_areas: areas.into_iter().map(Result::ok).collect(),
             initial_appearance: crate::receiver_ui::declared_appearance(d),
-            encoder_fps: airplay::display_max_fps(d).unwrap_or(2).min(2) as i32,
+            encoder_fps: airplay::display_max_fps(d).unwrap_or(fps_limit).min(fps_limit) as i32,
             initial_map, suggest_urls: suggest_url.into_iter().collect(), bmw_instrument: false,
         })
     }
@@ -220,21 +221,24 @@ impl Display {
 fn candidate_diagnostic(index: usize, display: &Value, candidate: Result<&Display, &str>) -> String {
     fn number(value: Option<&Value>) -> String {
         match value {
-            Some(value) => value.as_int().map_or_else(|| "invalid".into(), |number| number.to_string()),
+            Some(value) => airplay::pixel_value(value).map_or_else(|| "invalid".into(), |number| number.to_string()),
             None => "absent".into(),
         }
     }
     fn rectangle(value: &Value) -> String {
         if value.as_dict().is_none() { return "invalid".into(); }
         let [x, y, w, h] = ["originXPixels", "originYPixels", "widthPixels", "heightPixels"]
-            .map(|key| number(value.get(key)));
+            .map(|key| number(value.get(key).or_else(|| match key {
+                "widthPixels" => value.get("pixelWidth"), "heightPixels" => value.get("pixelHeight"), _ => None,
+            })));
         format!("({x},{y},{w},{h})")
     }
-    let uuid_field = match display.get("uuid") {
+    let uuid_field = match airplay::DISPLAY_UUID_KEYS.into_iter().find_map(|key| display.get(key)) {
         Some(Value::String(_)) => "string",
         Some(Value::Data(bytes)) if bytes.len() == 16 => "bytes16",
         Some(Value::Data(_)) => "invalid_bytes",
         Some(Value::Int(_)) => "integer",
+        Some(Value::Uid(_)) => "uid",
         Some(_) => "invalid",
         None => "absent",
     };
@@ -247,7 +251,8 @@ fn candidate_diagnostic(index: usize, display: &Value, candidate: Result<&Displa
         None => "absent".into(),
     };
     let mut line = format!("type111[{index}] uuid_field={uuid_field} widthPixels={} heightPixels={} initialViewArea={} viewAreas={view_count}",
-        number(display.get("widthPixels")), number(display.get("heightPixels")), number(initial));
+        number(display.get("widthPixels").or_else(|| display.get("pixelWidth"))),
+        number(display.get("heightPixels").or_else(|| display.get("pixelHeight"))), number(initial));
     line.push_str(&format!(" maxFPS={}", airplay::display_max_fps(display)
         .map_or_else(|| number(display.get("maxFPS")), |fps| fps.to_string())));
     // Use the selected view when supplied. Bound output and never dump raw plist strings.
@@ -301,14 +306,14 @@ impl Offer {
             let announced_map = info.get("altScreenSuggestUIURLs").and_then(Value::as_array)
                 .is_some_and(|urls| urls.iter().filter_map(Value::as_str).any(|url| instrument_url_options(url, true).is_some()));
             let invalid_auxiliary = info.get("displays").is_some_and(|value|
-                value.as_array().is_none_or(|displays| displays.iter().any(|display| kind(display) == Some(111))));
+                value.as_array().is_none_or(|displays| displays.iter().any(|display| display_kind(display) == Some(111))));
             return (announced_map && !invalid_auxiliary && source_capable()).then_some(Self::AwaitingDisplays);
         }
         if bmw_mgu { return source_capable().then_some(Self::BmwInstrument); }
         // Some receivers return 455 or omit the complete display list at this stage.
         // A malformed or ambiguous explicit auxiliary declaration is never an invitation.
         if let Some(value) = info.get("displays") {
-            if value.as_array()?.iter().any(|d| kind(d) == Some(111)) { return None; }
+            if value.as_array()?.iter().any(|d| display_kind(d) == Some(111)) { return None; }
         }
         source_capable().then_some(Self::AwaitingDisplays)
     }
@@ -382,7 +387,7 @@ impl Offer {
         // Multiple declared targets must wait for the receiver's UUID, even if only one
         // encoder is available or the early offer identified a single candidate.
         let multiple = info.get("displays").and_then(Value::as_array).is_some_and(|entries|
-            entries.iter().filter(|d| kind(d) == Some(111)).count() > 1);
+            entries.iter().filter(|d| display_kind(d) == Some(111)).count() > 1);
         if multiple {
             for display in &mut displays { display.initial_map = None; }
         } else if let Self::Declared(early) = self {
@@ -429,6 +434,7 @@ enum MapRecovery {
     None,
     Permission,
     Binding,
+    CarWithDisplay,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -443,14 +449,20 @@ impl MapStatus {
 struct MapRebindWait {
     since: Option<tokio::time::Instant>,
     service: bool,
+    carwith: bool,
     grace_grant: Option<u64>,
 }
 
 impl MapRebindWait {
+    fn until_live_frame(&self) -> bool { self.service || self.carwith }
+
     fn expired(&mut self, observed_at: tokio::time::Instant, map: MapStatus) -> bool {
         let elapsed = observed_at.duration_since(*self.since.get_or_insert(observed_at));
-        self.service |= map.recovery != MapRecovery::None;
-        if !self.service { return elapsed >= MAP_REBIND_WINDOW; }
+        self.service |= matches!(map.recovery, MapRecovery::Permission | MapRecovery::Binding);
+        self.carwith |= map.recovery == MapRecovery::CarWithDisplay;
+        if !self.service {
+            return elapsed >= if self.carwith { CARWITH_REBIND_WINDOW } else { MAP_REBIND_WINDOW };
+        }
         if elapsed < MAP_SERVICE_RECOVERY { return false; }
         // Even a revoke and regrant between two polls must end the old grace period.
         if map.recovery == MapRecovery::Permission || map.permission_revision == 0 ||
@@ -500,6 +512,7 @@ impl Encoder {
             recovery: match recovery {
                 0 => MapRecovery::None,
                 2 => MapRecovery::Binding,
+                3 => MapRecovery::CarWithDisplay,
                 _ => MapRecovery::Permission,
             } }
     }
@@ -1005,8 +1018,8 @@ impl Commands {
         open_source: fn(&Display, u64, u64) -> Option<S>, map_status: fn() -> MapStatus, foreground: Option<fn() -> i64>,
     ) -> Self {
         let auxiliary = info.get("displays").and_then(Value::as_array).into_iter().flatten()
-            .filter(|d| kind(d)==Some(111));
-        let ids: Vec<_> = auxiliary.clone().filter_map(|d| uuid_text(d.get("uuid")))
+            .filter(|d| display_kind(d) == Some(111));
+        let ids: Vec<_> = auxiliary.clone().filter_map(display_uuid)
             .filter(|id| !same_uuid(id, &session.uuid)).collect();
         let enabled = alt_screen_enabled(reply);
         let mut matched_displays = 0;
@@ -1106,7 +1119,7 @@ fn response_port(body: &Value, display: &Display, conn: i64) -> Result<u16,Strin
         || reply.get("uuid").is_some() && !uuid_text(reply.get("uuid")).is_some_and(|u|same_uuid(&u,&display.uuid)) {
         return Err("mismatched type111 stream identity".into());
     }
-    reply.get("dataPort").and_then(Value::as_int).and_then(|p|u16::try_from(p).ok()).filter(|p|*p>0)
+    reply.get("dataPort").and_then(crate::airplay::valid_port)
         .ok_or_else(||"invalid type111 dataPort".into())
 }
 
@@ -1529,7 +1542,7 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                     let confirmed = reply.as_ref().is_some_and(|setup| {
                         setup.status() == 200 && setup.response_order < ack.response_order &&
                             crate::resource_trace::validate_ack("CLUSTER_SETUP", setup).is_ok() &&
-                            bplist::parse(&setup.body).is_ok_and(|body| response_port(&body, display, connection).is_ok())
+                            bplist::parse_rtsp(&setup.body).is_ok_and(|body| response_port(&body, display, connection).is_ok())
                     });
                     validate_teardown(&ack, display, connection, cleanup.stream.late_setup.is_some() && !confirmed)
                 });
@@ -2084,9 +2097,11 @@ impl From<&str> for StreamError {
 
 async fn wait_for_next_map_frame(requests: &mut watch::Receiver<Request>, selected: impl Fn(&Request) -> bool,
     (options_revision, guidance): (u64, u64), round: u64, written_keyframe: u64, display: &Display, map_status: fn() -> MapStatus,
-    expected_source: Option<(u64, u64)>) {
+    expected_source: Option<(u64, u64)>, sampled_at: tokio::time::Instant) {
     let written = tokio::time::Instant::now();
-    let next_update = written + Duration::from_millis(1000 / display.encoder_fps as u64);
+    // Charge capture, encoding and the socket write to this IC frame. Never accumulate missed ticks.
+    let start = if display.bmw_instrument { sampled_at } else { written };
+    let next_update = start + Duration::from_nanos(1_000_000_000u64.div_ceil(display.encoder_fps as u64));
     // The IC's moving base map does not require a new maneuver or scene revision.
     let next_refresh = if display.bmw_instrument { next_update } else { written + Duration::from_secs(1) };
     loop {
@@ -2251,7 +2266,7 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
     let retirement = retired.insert(ProbeRetirement { stream: RetiredStream { connection: conn, late_setup: None,
         recover_after_timeout: false, sender_until_teardown: None }, wrote_idr: false });
     crate::resource_trace::validate_ack("CLUSTER_PROBE_SETUP", &response)?;
-    let body = bplist::parse(&response.body).map_err(|e| e.to_string())?;
+    let body = bplist::parse_rtsp(&response.body).map_err(|e| e.to_string())?;
     let port = response_port(&body, display, conn)?;
     {
         let current = rx.borrow();
@@ -2597,7 +2612,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 if setup_late {
                     return Err("late type111 SETUP allocation".into());
                 }
-                let body = bplist::parse(&response.body).map_err(|e|e.to_string())?;
+                let body = bplist::parse_rtsp(&response.body).map_err(|e|e.to_string())?;
                 crate::resource_trace::validate_ack("CLUSTER_SETUP",&response)?;
                 let port = response_port(&body, display, conn)?;
                 if !allocation_current() { return Ok(()); }
@@ -2663,10 +2678,11 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
             if let Some(options_revision) = last_written_options {
                 crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{} adopted in-flight IDR connection={connection} revision={show_revision}",
                     session.control.trace_id()));
-                // Compass and ETA can be redrawn on the already configured decoder.
+                // The probe was sampled before SETUP and the showUI wait. Start the
+                // live cadence at its write, unless the grant requires new overlays.
                 if !overlay_changed {
                     wait_for_next_map_frame(&mut keyframe_requests, selected, (options_revision, frame.guidance), round,
-                        written_keyframe, display, map_status, Some((map.card, frame.scene))).await;
+                        written_keyframe, display, map_status, Some((map.card, frame.scene)), frame.completed_at.into()).await;
                 }
             }
         }
@@ -2718,7 +2734,11 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 if !map.active || map.round != round { break; }
                 let ready = map.ready_round() == Some(round) && map.card != 0;
                 let missing = !ready || card.load(Ordering::Acquire) != map.card || !encoder.is_current();
-                if (missing || rebind.service) && rebind.expired(observed_at, map) {
+                if missing && !rebind.carwith && map.recovery == MapRecovery::CarWithDisplay {
+                    crate::emit_log(&format!("{log_tag}: CarWith display missing connection={connection} holding type111 budget_ms={}",
+                        CARWITH_REBIND_WINDOW.as_millis()));
+                }
+                if (missing || rebind.until_live_frame()) && rebind.expired(observed_at, map) {
                     crate::emit_log(&format!("{log_tag}: map source rebind timed out; retiring type111 allocation"));
                     break;
                 }
@@ -2744,12 +2764,12 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     if !grant_current() { continue; }
                     let live = map_status();
                     if !live.active || live.round != round { break; }
-                    if rebind.service && rebind.expired(tokio::time::Instant::now(), live) { break; }
+                    if rebind.until_live_frame() && rebind.expired(tokio::time::Instant::now(), live) { break; }
                     if !encoder.is_current() || !live.ready || live.card != map.card { continue; }
                     // Binding alone is not progress. A revoke before the first live
                     // frame must not buy another 20 seconds on this allocation.
-                    if !rebind.service { rebind = MapRebindWait::default(); }
-                    if missing || !rebind.service {
+                    if !rebind.until_live_frame() { rebind = MapRebindWait::default(); }
+                    if missing || !rebind.until_live_frame() {
                         capture_failed_since = None;
                         idr_attempts = 0;
                     }
@@ -2818,11 +2838,13 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                         Err(_) if authorized() && map_ready() => return Err(StreamError::FirstIdrDeadline),
                         Err(_) => break,
                     },
-                    None if rebind.service => {
+                    None if rebind.until_live_frame() => {
                         // Binder cannot be cancelled. Retire this encoder if a new show
                         // supersedes it. A window verified just before the cutoff may
                         // finish its already-started sample within its normal 1s lifetime.
-                        let cutoff = rebind.since.unwrap() + MAP_SERVICE_RECOVERY + MAP_REBIND_WINDOW;
+                        let cutoff = rebind.since.unwrap() + if rebind.service {
+                            MAP_SERVICE_RECOVERY + MAP_REBIND_WINDOW
+                        } else { CARWITH_REBIND_WINDOW };
                         let finish = cutoff.max(tokio::time::Instant::now() + Duration::from_secs(1));
                         tokio::select! {
                             biased;
@@ -2931,6 +2953,10 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 crate::emit_log(&format!("{log_tag}: RTSP#{} refreshed type111 IDR connection={connection} canvas={}x{} card={} scene={scene} safe={:?} background={:?}",
                     session.control.trace_id(), display.width, display.height, map.card, presentation.safe, presentation.background));
             }
+            if rebind.carwith {
+                crate::emit_log(&format!("{log_tag}: CarWith live IDR restored connection={connection} card={} wait_ms={}",
+                    map.card, rebind.since.unwrap().elapsed().as_millis()));
+            }
             rebind = MapRebindWait::default();
             needs_idr = false;
             capture_failed_since = None;
@@ -2939,7 +2965,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
             last_written_options = Some(frame.options_revision);
             last_written_scene = Some(scene);
             wait_for_next_map_frame(&mut keyframe_requests, selected, (frame.options_revision, frame.guidance), round, written_keyframe,
-                display, map_status, frame_source).await;
+                display, map_status, frame_source, frame.sampled_at.into()).await;
             sample = None;
         }
         Ok(())
@@ -2953,7 +2979,7 @@ fn validate_teardown(reply: &crate::rtsp::RtspMessage, display: &Display, connec
     const NOT_FOUND: i64 = -6727;
     let mut identified = false;
     if !reply.body.is_empty() {
-        let body = bplist::parse(&reply.body).map_err(|_| "invalid type111 TEARDOWN body")?;
+        let body = bplist::parse_rtsp(&reply.body).map_err(|_| "invalid type111 TEARDOWN body")?;
         let matches_identity = |value: &Value| {
             value.get("type").is_none_or(|v| v.as_int() == Some(111)) &&
                 value.get("uuid").is_none_or(|v| uuid_text(Some(v)).is_some_and(|id| same_uuid(&id, &display.uuid))) &&
@@ -2965,7 +2991,7 @@ fn validate_teardown(reply: &crate::rtsp::RtspMessage, display: &Display, connec
             let [entry] = streams.as_array().ok_or("invalid type111 TEARDOWN stream list")?.as_slice() else {
                 return Err("ambiguous type111 TEARDOWN stream list".into());
             };
-            if kind(entry) != Some(111) || !matches_identity(entry) {
+            if entry.get("type").and_then(Value::as_int) != Some(111) || !matches_identity(entry) {
                 return Err("type111 TEARDOWN result identifies another stream".into());
             }
             identified |= entry.get("streamConnectionID").is_some();
@@ -3012,6 +3038,38 @@ mod tests {
             ("widthPixels",Value::int(1280)),("heightPixels",Value::int(720))])
     }
     fn aux() -> Display { declared(vec![display(111,AUX),display(110,MAIN)]).unwrap() }
+
+    #[test]
+    fn pixel_aliases_preserve_instrument_view_and_safe_area_limits() {
+        let instrument = |x| Value::dict(vec![("type", Value::int(111)), ("uuid", Value::str(AUX)),
+            ("pixelWidth", Value::str("1920")), ("pixelHeight", Value::real(900.0)),
+            ("maxFPS", Value::str("1")),
+            ("viewAreas", Value::array(vec![Value::dict(vec![
+                ("widthPixels", Value::str("1920")), ("heightPixels", Value::int(900)),
+                ("safeArea", Value::dict(vec![("originXPixels", Value::str(x)), ("originYPixels", Value::real(100.0)),
+                    ("pixelWidth", Value::str("480")), ("pixelHeight", Value::int(500))])),
+            ])]))]);
+        let parsed = declared(vec![display(110, MAIN), instrument("720")]).unwrap();
+        assert_eq!(parsed.background, [0, 0, 1920, 900]);
+        assert_eq!(parsed.safe, [720, 100, 480, 500]);
+        assert_eq!(parsed.encoder_fps, 1);
+        for x in ["1441", "-1", "0.3", "abc"] {
+            assert!(declared(vec![display(110, MAIN), instrument(x)]).is_none());
+        }
+    }
+
+    #[test]
+    fn display_declaration_instrument_uses_same_aliases_and_exact_types_as_main() {
+        let main = Value::dict(vec![("type", Value::str("110")), ("UUID", Value::Uid(77))]);
+        let instrument = |kind| Value::dict(vec![("type", kind), ("displayUUID", Value::str(AUX)),
+            ("widthPixels", Value::int(1280)), ("heightPixels", Value::int(720))]);
+        for kind in [Value::str("111"), Value::real(111.0)] {
+            let aux = instrument(kind);
+            assert_eq!(declared(vec![aux.clone(), main.clone()]).unwrap().uuid, AUX);
+            assert!(declared(vec![aux, display(110, AUX)]).is_none());
+        }
+        assert!(declared(vec![main, instrument(Value::real(111.5))]).is_none());
+    }
 
     #[test]
     fn session_info_diagnostic_identifies_an_invalid_selected_view_and_redacts_uuid() {
@@ -3106,11 +3164,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn instrument_336_bmw_refreshes_unchanged_guidance_at_bounded_rate() {
-        for (bmw, fps, ms) in [(true, 2, 500), (true, 1, 1000), (false, 2, 1000)] {
+        for (bmw, fps, ms) in [(true, 5, 200), (true, 2, 500), (true, 1, 1000), (false, 2, 1120)] {
             let (_tx, mut rx) = watch::channel(Request::default());
             let display = Display { bmw_instrument: bmw, encoder_fps: fps, ..aux() };
             let start = tokio::time::Instant::now();
-            wait_for_next_map_frame(&mut rx, |_| true, (0, 1), 0, 0, &display, ready_map, Some((1, 0))).await;
+            tokio::time::advance(Duration::from_millis(120)).await;
+            wait_for_next_map_frame(&mut rx, |_| true, (0, 1), 0, 0, &display, ready_map, Some((1, 0)), start).await;
             assert_eq!(start.elapsed(), Duration::from_millis(ms));
         }
     }
@@ -4217,7 +4276,7 @@ mod tests {
                 ])),
             ])]))]);
             displays = Offer::BmwInstrument.resolve(&info, &accepted_alt_screen()).unwrap();
-            assert_eq!((displays[0].width, displays[0].height, displays[0].encoder_fps), (96, 72, 2));
+            assert_eq!((displays[0].width, displays[0].height, displays[0].encoder_fps), (96, 72, 5));
             ingress.configure_views(&displays);
             let update = Value::dict(vec![("uuid", Value::str(BMW_IC_UUID)), ("viewAreaIndex", Value::int(1))]);
             assert_eq!(ingress.update_area(&update, Instant::now()), Some(true));
@@ -4257,7 +4316,7 @@ mod tests {
         } else if declared {
             |d: &Display, _, _| {
                 assert!(!DECLARED_OPENED.swap(true, Ordering::AcqRel), "showUI must retain the declared-canvas encoder");
-                assert_eq!((d.width, d.height, d.encoder_fps), (96, 72, 2));
+                assert_eq!((d.width, d.height, d.encoder_fps), (96, 72, 5));
                 assert_eq!(d.safe, [4, 2, 88, 64], "the probe must open with the current receiver view");
                 Some(ProbeMap { declared: true, bound_card: None, boundary: false })
             }
@@ -4428,7 +4487,10 @@ mod tests {
             assert!(selection.borrow().first_idr_written.load(Ordering::Acquire));
             assert!(timeout(Duration::from_millis(100), f.car.read_u8()).await.is_err());
         } else if !early_show && !new_overlays {
-            assert!(timeout(Duration::from_millis(250), socket.read_u8()).await.is_err());
+            // A live 5 fps IC can legitimately deliver its next frame after 200 ms.
+            // Before showUI, the probe must still be the only frame.
+            let quiet_ms = if boundary || prompt_show { 100 } else { 250 };
+            assert!(timeout(Duration::from_millis(quiet_ms), socket.read_u8()).await.is_err());
         }
         if boundary {
             let mut header = [0; 128];
@@ -5263,6 +5325,25 @@ mod tests {
     }
 
     #[test]
+    fn carwith_display_rebind_has_one_bounded_window_and_respects_declared_rate() {
+        let start = tokio::time::Instant::now();
+        let lost = MapStatus { ready: false, card: 0, recovery: MapRecovery::CarWithDisplay, ..ready_map() };
+        let mut wait = MapRebindWait::default();
+        assert!(!wait.expired(start, lost));
+        assert!(!wait.expired(start + Duration::from_secs(12), ready_map()));
+        assert!(wait.until_live_frame());
+        assert!(!wait.expired(start + Duration::from_millis(19999), lost));
+        assert!(wait.expired(start + Duration::from_secs(20), lost));
+        for (id, limit, expected) in [(BMW_IC_UUID, 60, 5), (BMW_IC_UUID, 3, 3), (AUX, 60, 2)] {
+            let mut panel = display(111, id);
+            if let Value::Dict(fields) = &mut panel { fields.push((Value::str("maxFPS"), Value::int(limit))); }
+            let info = Value::dict(vec![("displays", Value::array(vec![display(110, MAIN), panel]))]);
+            let displays = Offer::AwaitingDisplays.resolve(&info, &accepted_alt_screen()).unwrap();
+            assert_eq!(displays[0].encoder_fps, expected);
+        }
+    }
+
+    #[test]
     fn service_recovery_deadlines_do_not_slide_or_extend_an_ordinary_rebind() {
         let start = tokio::time::Instant::now();
         let deadline = start + MAP_SERVICE_RECOVERY;
@@ -5477,6 +5558,8 @@ mod tests {
         static SCENE: AtomicU64 = AtomicU64::new(1);
         static ENCODERS: AtomicUsize = AtomicUsize::new(0);
         static WAITING: tokio::sync::Notify = tokio::sync::Notify::const_new();
+        static CARWITH: AtomicBool = AtomicBool::new(false);
+        static LOST: tokio::sync::Notify = tokio::sync::Notify::const_new();
         static AUTHORIZED: AtomicBool = AtomicBool::new(true);
         struct ReusableMap(AtomicU64);
         impl MapSource for ReusableMap {
@@ -5507,6 +5590,7 @@ mod tests {
             }, || {
                 let card = CARD.load(Ordering::Acquire);
                 let recovery = if card != 0 { MapRecovery::None }
+                    else if CARWITH.load(Ordering::Acquire) { LOST.notify_one(); MapRecovery::CarWithDisplay }
                     else if AUTHORIZED.load(Ordering::Acquire) { MapRecovery::Binding }
                     else { WAITING.notify_one(); MapRecovery::Permission };
                 MapStatus { card, ready: card != 0, recovery, scene: SCENE.load(Ordering::Acquire), ..ready_map() }
@@ -5522,7 +5606,16 @@ mod tests {
         let (mut peer, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
         let (header, _) = read_instrument_packet(&mut peer).await;
         assert_eq!(header[4], 1);
-        for (nonce, (card, scene)) in [(1, 1), (2, 1), (2, 2), (3, 2), (4, 2)].into_iter().enumerate() {
+        for (nonce, (card, scene)) in [(1, 1), (2, 1), (2, 2), (3, 2), (4, 2), (5, 2)].into_iter().enumerate() {
+            if card == 5 {
+                CARWITH.store(true, Ordering::Release);
+                CARD.store(0, Ordering::Release);
+                timeout(Duration::from_secs(2), LOST.notified()).await.unwrap();
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(12)).await;
+                tokio::task::yield_now().await;
+                tokio::time::resume();
+            }
             if card == 4 {
                 // Start the 20s clock on the missing-source poll. Only the grant is
                 // ready at the boundary. The verified window arrives a tick later.
@@ -5555,6 +5648,9 @@ mod tests {
         }
         assert_eq!(ENCODERS.load(Ordering::Acquire), 1);
         assert!(timeout(Duration::from_millis(40), f.car.read_u8()).await.is_err());
+        // stopUI interrupts a second display loss before its 20s deadline.
+        CARD.store(0, Ordering::Release);
+        timeout(Duration::from_secs(2), LOST.notified()).await.unwrap();
         assert!(commands.handle("stopUI", &command(AUX, "")));
         let teardown = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
         assert_eq!(teardown.body, stream_body(AUX, None));
@@ -7354,7 +7450,23 @@ mod tests {
     #[tokio::test]
     async fn requested_cluster_setup_waits_for_a_frame_on_the_current_main_connection() {
         use crate::screen_resource::tests::{Fixture, read, reply};
-        use tokio::{io::AsyncReadExt, net::{TcpListener, TcpStream}, time::timeout};
+        use tokio::{net::{TcpListener, TcpStream}, time::timeout};
+        // stopUI may outrun dispatch of the 400 reply. Only a cleanup for that
+        // exact previous SETUP is allowed before the new main sender writes.
+        async fn expect_no_setup(car: &mut TcpStream, previous: &crate::rtsp::RtspMessage) {
+            if timeout(Duration::from_millis(50), car.peek(&mut [0])).await.is_err() { return; }
+            let cleanup = read(car).await;
+            assert!(cleanup.first_line.starts_with("TEARDOWN "), "{}", cleanup.first_line);
+            let id = |msg: &crate::rtsp::RtspMessage| {
+                let body = bplist::parse(&msg.body).unwrap();
+                let stream = setup_stream::select(&body, 111, false).unwrap();
+                assert_eq!(stream.get("uuid").and_then(Value::as_str), Some(AUX));
+                stream.get("streamConnectionID").and_then(Value::as_int).unwrap()
+            };
+            assert_eq!(id(&cleanup), id(previous));
+            reply(car, &cleanup, 200, &[]).await;
+            assert!(timeout(Duration::from_millis(50), car.peek(&mut [0])).await.is_err());
+        }
         let mut f = Fixture::new(crate::modes::Modes::initial()).await;
         let display = Display { width:64, height:48, safe:[0,0,64,48], background:[0,0,64,48],
             view_areas:Vec::new(), initial_appearance:(None, None), uuid:AUX.into(), encoder_fps:2, initial_map:None, suggest_urls:Vec::new(), bmw_instrument:false };
@@ -7373,8 +7485,8 @@ mod tests {
         let (mut main, _peer) = main_sender(47).await;
         commands.handle("showUI", &request);
         main.send_video_annexb(&[0,0,1,0x41,9],1000).await.unwrap();
-        let mut byte = [0];
-        assert!(timeout(Duration::from_millis(50), f.car.read(&mut byte)).await.is_err());
+
+        assert!(timeout(Duration::from_millis(50), f.car.peek(&mut [0])).await.is_err());
         main.send_video_annexb(SAMPLE,2000).await.unwrap();
         commands.handle("forceKeyFrame", &request);
         let setup = read(&mut f.car).await;
@@ -7390,7 +7502,7 @@ mod tests {
         main.send_video_annexb(SAMPLE,3000).await.unwrap();
         commands.handle("stopUI", &request);
         commands.handle("showUI", &request);
-        assert!(timeout(Duration::from_millis(50), f.car.read(&mut byte)).await.is_err());
+        expect_no_setup(&mut f.car, &setup).await;
         replacement.send_video_annexb(SAMPLE,4000).await.unwrap();
         drop(main);
         commands.handle("forceKeyFrame", &request);
@@ -7404,7 +7516,7 @@ mod tests {
         paused.await.unwrap();
         commands.handle("stopUI", &request);
         commands.handle("showUI", &request);
-        assert!(timeout(Duration::from_millis(50), f.car.read(&mut byte)).await.is_err());
+        expect_no_setup(&mut f.car, &setup).await;
         drop(commands);
         worker.await.unwrap();
     }
@@ -7812,12 +7924,23 @@ mod tests {
         let body=|fields| Value::dict(vec![("streams",Value::array(vec![Value::dict(fields)]))]);
         let decode=|fields| response_port(&body(fields),&d,123);
         assert_eq!(decode(vec![("type",Value::int(111)),("dataPort",Value::int(4400))]),Ok(4400));
-        for extra in [("uuid",Value::str(MAIN)),("streamConnectionID",Value::int(124))] {
+        for port in [Value::str("4400"), Value::real(4400.0)] {
+            assert_eq!(decode(vec![("type",Value::int(111)),("dataPort",port),("streamConnectionID",Value::int(123))]),Ok(4400));
+        }
+        for extra in [("uuid",Value::str(MAIN)),("streamConnectionID",Value::int(124)),("streamConnectionID",Value::str("123"))] {
             assert!(decode(vec![("type",Value::int(111)),("dataPort",Value::int(4400)),extra]).is_err());
         }
         for port in [-1,0,65536] { assert!(decode(vec![("type",Value::int(111)),("dataPort",Value::int(port))]).is_err()); }
         assert!(decode(vec![("type",Value::int(110)),("dataPort",Value::int(4400))]).is_err());
         assert!(decode(vec![("dataPort",Value::int(4400))]).is_err());
+        // Alternate type encodings apply to /info declarations only.
+        for kind in [Value::str("111"), Value::real(111.0)] {
+            let data = body(vec![("type", kind), ("dataPort", Value::int(4400))]);
+            assert!(response_port(&data, &d, 123).is_err());
+            let mut ack = crate::rtsp::parse_rtsp_messages(&mut b"RTSP/1.0 200 OK\r\n\r\n".to_vec()).unwrap().remove(0);
+            ack.body = bplist::encode(&data);
+            assert!(validate_teardown(&ack, &d, 123, false).is_err());
+        }
         for connection in [None,Some(123)] {
             let wire=bplist::parse(&stream_body(AUX,connection)).unwrap();
             let streams=wire.get("streams").unwrap().as_array().unwrap();

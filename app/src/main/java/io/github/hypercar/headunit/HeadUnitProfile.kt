@@ -2,6 +2,9 @@ package io.github.hypercar.headunit
 
 import io.github.hypercar.settings.SettingsStore
 
+/** Successive #345 controls. The normal setting uses the common availability fallback. */
+enum class Hcp3Trial { NO_EA, KEEP_AUDIO, AUTO }
+
 /**
  * 车机「档案」：把**品牌/型号特有的行为差异**集中到一个对象里。
  *
@@ -98,7 +101,14 @@ data class HeadUnitProfile(
     val listing: HeadUnitListing = HeadUnitListing(),
     val translations: Map<String, HeadUnitTranslation> = emptyMap(),
     internal val compatibilityCaffTarget: String? = null,
+    internal val hcp3Trial: Hcp3Trial = Hcp3Trial.AUTO,
 ) {
+    internal val preserveAudioAfterRfcomm: Boolean get() =
+        id == HeadUnitProfiles.AUDI_HCP3_ID && hcp3Trial != Hcp3Trial.NO_EA
+
+    internal val allowAvailabilityFallback: Boolean get() =
+        id != HeadUnitProfiles.AUDI_HCP3_ID || hcp3Trial == Hcp3Trial.AUTO
+
     internal val offersCompatibilityCaff: Boolean get() =
         id == HeadUnitProfiles.GENERIC.id || id == HeadUnitProfiles.MOTORCYCLE_ID ||
             HeadUnitProfiles.builtin.none { it.id == id }
@@ -125,6 +135,9 @@ data class HeadUnitProfile(
     /** Pin ID6 to its own audio-first bootstrap; stale caches cannot mix receiver strategies.
      * Mercedes keeps the MB_D-PP reference policy, including MB_E-P models. */
     fun connectionPolicy(): HeadUnitProfile = when (id) {
+        HeadUnitProfiles.AUDI_HCP3_ID -> copy(openEaSessions = false, sendCarPlayAvailability = true,
+            dropProfilesBeforeIap2 = true, compatibilityCaffTarget = null, nbtAudioFirst = false,
+            mbuxScreenBootstrap = false, id9ScreenBootstrap = false)
         HeadUnitProfiles.WIRELESS_BOX_ID -> copy(id9ScreenBootstrap = true, mbuxScreenBootstrap = false,
             nbtAudioFirst = false, useScreenResourceLifecycle = true, requireAirplayActivation = true)
         // ID6 uses the targeted, one-shot BMW probe instead of the general outbound loop.
@@ -181,12 +194,14 @@ data class HeadUnitProfile(
  * 内置档案表。新增品牌：在这里加一个 `val`，并在 [all] 里注册。
  */
 object HeadUnitProfiles {
+    internal const val AUDI_HCP3_ID = "audi_hcp3"
     internal const val WIRELESS_BOX_ID = "wireless_carplay_box"
     internal const val MOTORCYCLE_ID = "motorcycle_generic"
     internal const val CITROEN_VISTEON_ID = "citroen_visteon"
     internal const val TOYOTA_WILDLANDER_ID = "toyota_wildlander"
     internal const val LINCOLN_ID = "lincoln_generic"
     internal const val HONDA_HFT1_ID = "honda_hft1"
+    internal const val LANTONDA_T113_ID = "lantonda_t113"
     internal const val GM_CADILLAC_ID = "gm_cadillac"
     internal const val TOYOTA_WILDLANDER_PAIRING_HINT =
         "车机首次弹出互联选择时，请在 8 秒内点「Apple CarPlay」。超时后可从车机「更多应用 → 手机互联」重新开启。"
@@ -368,6 +383,18 @@ object HeadUnitProfiles {
         touchDisplay = null,
         pairingHint = "在 MMI 中选择 Apple CarPlay 并确认手机；接受蓝牙与 Wi-Fi 提示，等待车机完成邀请",
     )
+    // #345 uses the new 4300/4301 exchange. Keep MIB3's legacy AP discovery tied to its own id.
+    val AUDI_HCP3 = AUDI_MIB3.copy(
+        id = AUDI_HCP3_ID,
+        label = "Audi HCP3",
+        model = "A5L / HCP3 (E3 1.2)",
+        listing = HeadUnitListing(brandId = "audi", brandName = AUDI_MIB3.listing.brandName,
+            platformName = "HCP3", vehicleModels = listOf("A5L"), aliases = listOf("CARIAD", "hcp3_e3_1_2")),
+        notes = "新款奥迪大联屏。由车机启动无线 CarPlay，不主动打开 EA 私有会话。",
+        verified = false,
+        openEaSessions = false,
+    )
+
     /** VW4131/VW4211 baseline; confirmed connecting by community feedback on 2026-11-07. */
     val VOLKSWAGEN = HeadUnitProfile(
         id = "volkswagen_mib",
@@ -509,10 +536,31 @@ object HeadUnitProfiles {
         ),
     )
 
+    val LANTONDA_T113 = GENERIC.copy(
+        id = LANTONDA_T113_ID,
+        label = "联安通达 T113",
+        model = "NFCK 后装",
+        notes = "通过蓝牙获取热点凭据后等待车机邀请。支持 ColorOS Car+ 画面源。",
+        verified = true,
+        sendCarPlayAvailability = true,
+        openEaSessions = false,
+        sendTransportIdentifier = false,
+        dropProfilesBeforeIap2 = false,
+        allowOutboundIap2 = true,
+        requireAirplayActivation = true,
+        fallbackAirplayPorts = listOf(7000),
+        touchDisplay = "1280x720",
+        pairingHint = "先在系统蓝牙中配对车机，再选择对应的目标设备。使用 ColorOS 手机时可选 Car+ 画面源。断开后点「连接」重新获取热点凭据。",
+        listing = HeadUnitListing(
+            brandId = "lantonda", brandName = "联安通达 Lantonda", platformName = "T113 / NFCK",
+            aliases = listOf("LATDSRM", "T113_CP", "NFCK", "T113i_DA", "联安通达"),
+        ),
+    )
+
     /** 内置档案（出厂就有的，断网也一定在）。宝马排第一：它是默认档案。 */
     val builtin: List<HeadUnitProfile> =
-        listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, WIRELESS_BOX, MOTORCYCLE, WINPLAY, AUDI_MIB3, VOLKSWAGEN,
-            CITROEN, CITROEN_VISTEON, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN, HONDA_HFT1, GM_CADILLAC)
+        listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, WIRELESS_BOX, MOTORCYCLE, WINPLAY, AUDI_MIB3, AUDI_HCP3, VOLKSWAGEN,
+            CITROEN, CITROEN_VISTEON, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN, HONDA_HFT1, GM_CADILLAC, LANTONDA_T113)
 
     /**
      * 全部可用档案 = 内置 + 远程（GitHub 下发的 `profiles/headunits.json`）。

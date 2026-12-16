@@ -62,6 +62,11 @@
     <string name="profile_winplay_notes">Uses the control port advertised via mDNS when available. The receiver checks the phone’s Bluetooth MAC address.</string>
     <string name="profile_winplay_pairing_hint">Select Start Receiving in WinPlay before connecting your phone.</string>
     <string name="profile_audi_mib3_brand_name">Audi</string>
+    <string name="profile_audi_hcp3_notes">For newer Audi panoramic displays. The head unit starts wireless CarPlay. Private EA sessions stay off.</string>
+    <string name="profile_hcp3_no_ea">1 Disable EA</string>
+    <string name="profile_hcp3_keep_audio">2 Keep BT audio</string>
+    <string name="profile_hcp3_auto">3 Auto</string>
+    <string name="profile_hcp3_trials">All modes disable EA. Modes 2 and 3 keep Bluetooth audio after the control link opens. Mode 3 also tries alternate message formats if the head unit stays silent. Applies on the next connection.</string>
     <string name="profile_audi_mib3_notes">Keeps the Bluetooth control connection open. Supports mDNS endpoint discovery and late 0x4301 messages.</string>
     <string name="profile_audi_mib3_pairing_hint">Select Apple CarPlay in MMI and confirm your phone. Accept the Bluetooth and Wi-Fi prompts, then wait for the head unit’s invitation.</string>
     <string name="profile_volkswagen_label">Volkswagen</string>
@@ -101,6 +106,12 @@
     <string name="profile_cadillac_brand_name">Cadillac</string>
     <string name="profile_gm_cadillac_notes">Based on the 2024 Cadillac CT4 (GM / Cinemo). The phone starts iAP2 with HFP/A2DP retained.</string>
     <string name="profile_gm_cadillac_hint">Start the connection in HyperCar, then choose to connect a new device in the Cadillac mobile devices menu.</string>
+    <string name="profile_lantonda_t113_label">Lantonda T113</string>
+    <string name="profile_lantonda_t113_model">NFCK aftermarket</string>
+    <string name="profile_lantonda_brand_name">Lantonda</string>
+    <string name="profile_lantonda_platform_name">T113 / NFCK</string>
+    <string name="profile_lantonda_t113_notes">Waits for a head unit invitation after receiving hotspot credentials over Bluetooth. Supports ColorOS Car+.</string>
+    <string name="profile_lantonda_t113_hint">Pair the head unit in Bluetooth settings and select it as the target. On ColorOS, you can select Car+ as the display source. After disconnecting, tap Connect to request fresh hotspot credentials.</string>
     <string name="profile_legacy_idrive_hint">For the first connection, select this device as your CarPlay phone in iDrive and confirm on the head unit.</string>
     <string name="profile_legacy_carplay_hint">For the first connection, select this phone as the CarPlay device on the head unit and confirm if prompted.</string>
     <string name="profile_legacy_wildlander_notes">For the 2023 Wildlander with a Hangsheng head unit. Uses the generic connection sequence and pauses empty media library updates to investigate disconnections.</string>

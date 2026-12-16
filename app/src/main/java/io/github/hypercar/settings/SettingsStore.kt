@@ -3,6 +3,7 @@
 import android.content.Context
 import android.content.SharedPreferences
 import io.github.hypercar.bluetooth.CarTargetPolicy
+import io.github.hypercar.headunit.Hcp3Trial
 import io.github.hypercar.net.PhoneIdentitySnapshot
 import io.github.hypercar.yadea.YadeaSettings
 
@@ -173,6 +174,13 @@ object SettingsStore {
         get() = p().getString(KEY_HEAD_UNIT, "bmw_id85") ?: "bmw_id85"
         set(v) = p().edit().putString(KEY_HEAD_UNIT, v).apply()
 
+    var hcp3Trial: Hcp3Trial
+        get() {
+            val key = p().getString("audi_hcp3_trial", null)
+            return Hcp3Trial.entries.firstOrNull { it.name == key } ?: Hcp3Trial.AUTO
+        }
+        set(v) = p().edit().putString("audi_hcp3_trial", v.name).apply()
+
     /**
      * 远程车机档案（GitHub 下发的 JSON 原文）。空 = 只用内置档案。
      *
@@ -227,6 +235,16 @@ object SettingsStore {
     internal fun carHotspotAp(receiver: String?, ssid: String): io.github.hypercar.net.CarWifiApMemory.AccessPoint? {
         val key = io.github.hypercar.net.CarWifiApMemory.key(receiver, ssid) ?: return null
         return io.github.hypercar.net.CarWifiApMemory.decode(p().getString(key, null))
+    }
+
+    internal fun fullScanChannel(receiver: String, ssid: String): Int? {
+        val key = io.github.hypercar.net.CarWifiApMemory.key(receiver, ssid) ?: return null
+        return p().getInt("$key.full_scan_channel", 0).takeIf { it > 0 }
+    }
+
+    internal fun rememberFullScanChannel(receiver: String, ssid: String, channel: Int) {
+        val key = io.github.hypercar.net.CarWifiApMemory.key(receiver, ssid) ?: return
+        p().edit().putInt("$key.full_scan_channel", channel).apply()
     }
 
     internal fun rememberCarHotspotAp(receiver: String, ssid: String, ap: io.github.hypercar.net.CarWifiApMemory.AccessPoint) {
