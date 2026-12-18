@@ -7,6 +7,7 @@
 pub(crate) mod navigation;
 mod media_info;
 mod session;
+pub(crate) use session::VoiceRoute;
 mod protocol_selection;
 use protocol_selection::RoundEnd;
 pub(crate) mod vehicle_gps;
@@ -712,6 +713,7 @@ impl CarLifeHub {
             }
             let automatic=config.dialect==CarLifeDialect::SystemAuto;
             let mut selection=protocol_selection::Selection::new(config.dialect);
+            let configured_microphone=config.microphone.clone();
             let mut config=config;
             let mut throttle=DialLogThrottle::new();
             let mut first_refusal_at: Option<tokio::time::Instant> = None;
@@ -728,6 +730,7 @@ impl CarLifeHub {
             let mut round_number = 0u64;
             loop {
                 config.dialect=selection.current();
+                config.microphone=round_microphone(config.dialect, configured_microphone.as_ref());
                 // Own all seven sockets together. A failed/closed CMD invalidates the whole round.
                 let mut sockets=Vec::new();
                 let mut cmd_refused = false;
@@ -887,7 +890,7 @@ impl CarLifeHub {
                 children.abort_all(); while children.join_next().await.is_some() {}
                 stop.retire_reopen_video();
                 queue.lock().clear();
-                if let Some(mic) = config.microphone.as_ref() { mic.request(false); }
+                if let Some(mic) = configured_microphone.as_ref() { mic.request(false); }
                 let _ = events_task.send(CarLifeEvent::NavigationReset);
                 if stop.is_retired() {return;}
                 if let Err(error) = &outcome {
@@ -1004,6 +1007,23 @@ impl CarLifeHub {
         if queue.len()>=256 {queue.remove(0);}
         queue.push(value);
         true
+    }
+
+    pub(crate) fn system_voice_route(&self) -> Option<VoiceRoute> {
+        if self.stop.is_retired() { return None; }
+        self.system_voice.as_ref()?.route()
+    }
+
+    pub(crate) fn system_voice_route_at(&self, received_at: std::time::Instant) -> Option<VoiceRoute> {
+        if self.stop.is_retired() { return None; }
+        self.system_voice.as_ref()?.route_at(received_at)
+    }
+
+    pub(crate) fn encrypted_voice_start(&self, epoch: u64) -> bool {
+        let queued = self.system_voice.as_ref().is_some_and(|target|
+            target.encrypted_start(epoch, || self.queue_hard_key(0x21, Duration::from_secs(2))));
+        crate::emit_hid_log(&format!("VOICE-KEY: System encrypted CTRL epoch={epoch} key=0x21 queued={queued}"));
+        queued
     }
 
     pub fn system_voice_epoch(&self) -> Option<u64> {
@@ -1226,6 +1246,15 @@ fn dial_retry_delay(cmd_refused: bool, selection_delay: Duration) -> Duration {
     } else {
         selection_delay
     }
+}
+
+fn round_microphone(
+    dialect: CarLifeDialect,
+    configured: Option<&Arc<crate::mic_probe::ProbeControl>>,
+) -> Option<Arc<crate::mic_probe::ProbeControl>> {
+    // Plaintext System CarLife (3.0/3.2) always keeps the phone microphone;
+    // only encrypted 4.1 sessions may arm the car microphone and VR lane.
+    (dialect == CarLifeDialect::CarWithEncrypted41).then(|| configured.cloned()).flatten()
 }
 
 /// 单调毫秒时间戳（媒体帧头用；只需相对值）。
@@ -2264,5 +2293,15 @@ mod media_tts_downlink_tests {
         assert_eq!(dial_retry_delay(true, Duration::from_secs(1)), Duration::from_millis(250));
         assert_eq!(dial_retry_delay(false, Duration::from_secs(1)), Duration::from_secs(1));
         assert_eq!(dial_retry_delay(true, Duration::from_secs(15)), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn round_microphone_only_arms_for_encrypted_41() {
+        let probe = Arc::new(crate::mic_probe::ProbeControl::for_carwith());
+        assert!(round_microphone(CarLifeDialect::CarWithEncrypted41, Some(&probe)).is_some());
+        assert!(round_microphone(CarLifeDialect::CarWithEncrypted41, None).is_none());
+        assert!(round_microphone(CarLifeDialect::SystemPlain30, Some(&probe)).is_none());
+        assert!(round_microphone(CarLifeDialect::SystemPlain32, Some(&probe)).is_none());
+        assert!(round_microphone(CarLifeDialect::SystemAuto, Some(&probe)).is_none());
     }
 }

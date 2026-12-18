@@ -35,6 +35,7 @@ import io.github.hypercar.bluetooth.SystemDiscoverabilityPrompt
 import io.github.hypercar.bluetooth.firstPairingDiscoverabilityReady
 import io.github.hypercar.autowake.HyperCarService
 import io.github.hypercar.carui.CarUiCaster
+import io.github.hypercar.carui.CarMediaKeys
 import io.github.hypercar.carui.MusicBridge
 import io.github.hypercar.core.AudioStats
 import io.github.hypercar.core.LinkState
@@ -60,6 +61,7 @@ import io.github.hypercar.net.WifiReconnectSignals
 import io.github.hypercar.net.CtrlInvitation
 import io.github.hypercar.net.CtrlDiscoveryTrace
 import io.github.hypercar.net.SpecifierPermissions
+import io.github.hypercar.net.WifiChannelHistory
 import io.github.hypercar.net.WifiJoiner
 import io.github.hypercar.net.BluetoothHotspot
 import io.github.hypercar.settings.SettingsStore
@@ -72,6 +74,7 @@ import io.github.hypercar.yadea.YadeaP2p
 import io.github.hypercar.yadea.YadeaProjectionService
 import io.github.hypercar.yadea.YadeaScanHandoff
 import io.github.hypercar.spike.SpikeShell
+import io.github.hypercar.spike.MapShellRecovery
 import io.github.hypercar.shizuku.ShizukuTools
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
@@ -1140,14 +1143,36 @@ object HyperCarRepo {
     }
 
     private val mapBinding = java.util.concurrent.atomic.AtomicBoolean()
+    private val mapRecovery = MapShellRecovery()
+
+    internal fun mapShellReady(access: CarWithEntryGate.MapAccess) = mapRecovery.ready(access)
+
     internal fun restoreMapService(access: CarWithEntryGate.MapAccess) {
         val app = appContext() ?: return
-        if (!mapBinding.compareAndSet(false, true)) return
+        if (access !== instrumentMapAccess || !mapBinding.compareAndSet(false, true)) return
         scope.launch {
             try {
-                if (access !== instrumentMapAccess || SpikeShell.isConnected()) return@launch
-                val result = SpikeShell.connect(app) { access === instrumentMapAccess }
-                if (access === instrumentMapAccess) log("CARWITH-MAP: shell=$result")
+                if (access !== instrumentMapAccess || SpikeShell.mapServiceBinder != null) return@launch
+                val start = android.os.SystemClock.elapsedRealtime()
+                val lane = mapRecovery.begin(access, start) ?: return@launch
+                log("CARWITH-MAP: grant=ready shell=missing bind=$lane")
+                val result = if (lane == MapShellRecovery.Lane.MAP) {
+                    SpikeShell.bindIsolatedMap(app, access.broker) { access === instrumentMapAccess }
+                } else {
+                    // Recheck after taking the shared bind mutex. Never reprobe or detach a
+                    // host just established by a call, projection or audio capture.
+                    SpikeShell.connect(app, mapOnly = true) { access === instrumentMapAccess && !SpikeShell.isConnected() }
+                }
+                if (access !== verifyInstrumentMapAccess()) return@launch
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (SpikeShell.mapServiceBinder != null) {
+                    mapRecovery.ready(access)
+                    log("CARWITH-MAP: shell=ready bind=$lane elapsedMs=${now - start} resample=true")
+                    io.github.hypercar.core.CarWithInstrumentMap.serviceReady(access)
+                } else {
+                    val wait = mapRecovery.failed(access, now, result == io.github.hypercar.spike.CALLBACK_TIMEOUT)
+                    log("CARWITH-MAP: shell=$result bind=$lane elapsedMs=${now - start} retryMs=$wait")
+                }
             } finally { mapBinding.set(false) }
         }
     }
@@ -5028,6 +5053,7 @@ object HyperCarRepo {
         val requestReceiver = PairingEvidence.receiverKey(requestPeer?.peer) ?: wifiReceiverKey()
         hudSessionEnabled = false
         io.github.hypercar.carui.CarSpeechValidation.cancel()
+        io.github.hypercar.voice.VoiceAssistantController.cancel()
         // Retire the UI and capture its map evidence before clearing the Link reader.
         // Display and encoder cleanup can block in shell calls, so it runs asynchronously.
         sessionUiJob?.cancel()
@@ -5111,6 +5137,8 @@ object HyperCarRepo {
     // ---------------------------------------------------------------- WiFi
 
     /** Learn only from a successful current engine's Network, never from a scan or receiver MAC. */
+    private val wifiChannelHistory = WifiChannelHistory()
+
     private fun preferSuccessfulBmwAp(): Boolean =
         headUnitProfile.id == HeadUnitProfiles.BMW_ID85.id && !headUnitProfile.allowOutboundIap2
 
@@ -5974,11 +6002,32 @@ object HyperCarRepo {
         try { ensureCurrent(); wifiJoiner = joiner } finally { autoConnectChanges.unlock() }
         val ssid = endpoint.ssid
         val psk = endpoint.passphrase
+        var channelTrial: WifiChannelHistory.Trial? = null
         var recoveredScanPeer: String? = null
         var matchingAfterScan: Network? = null
         val network = if (!ssid.isNullOrBlank() && psk != null) {
             val hotspot = requestHotspot()?.takeIf { endpoint.canRequestHotspot(it) }
-            val preferSuccessfulAp = preferSuccessfulBmwAp() && hotspot != null
+            val bmwPolicy = preferSuccessfulBmwAp()
+            val preferSuccessfulAp = bmwPolicy && hotspot != null
+            val channel = endpoint.wifiChannel
+            val learnedScan = bmwPolicy && hotspot != null && channel != null &&
+                SettingsStore.fullScanChannel(hotspot.peer, ssid) == channel
+            if (bmwPolicy) {
+                autoConnectChanges.lock()
+                try {
+                    ensureCurrent()
+                    if (wifiJoiner !== joiner) throw CancellationException("网络租约已更换")
+                    if (hotspot != null && channel != null && WifiChannelHistory.eligible(
+                            bmwPolicy, android.os.Build.VERSION.SDK_INT, channel,
+                            reconnect = pairedManualBmw || afterCachedJoin, learned = learnedScan, explicitAp = hotspot.bssid != null
+                        ) && !SettingsStore.isCarPaired(hotspot.peer) && !credentialsSuperseded() &&
+                        endpoints?.joinChannelChanged(endpoint) != true) {
+                        channelTrial = wifiChannelHistory.begin(attempt, hotspot, channel, endpoint.wifiSecurityType,
+                            psk, SystemClock.elapsedRealtime())
+                    } else wifiChannelHistory.skip(attempt)
+                } finally { autoConnectChanges.unlock() }
+                if (channelTrial?.fullScan == true) log("WIFI-JOIN: attempt=$attempt channel=$channel full_scan_preferred=1 reason=two_failed_joins")
+            }
             val cachedHandoffAdvertiser = ctrlAdvertiser.takeIf { (afterCachedJoin || pairedManualBmw) && !replacingCredentials }
             push(link = LinkState.Negotiating("连接车机局域网，首次请确认系统提示"))
             log("WIFI: 加入热点 $ssid，方式=HyperCar 专用局域网（最多60s）；其它 App 保留系统互联网")
@@ -5989,8 +6038,8 @@ object HyperCarRepo {
                 rememberedBssid = SettingsStore.carHotspotBssid(
                     currentBluetoothHotspot(attempt)?.peer ?: sessionReceiverMac ?: wifiReceiverMac ?: SettingsStore.targetCarMac, ssid),
                 preferSuccessfulAp = preferSuccessfulAp,
-                preferFullScan = preferSuccessfulAp && hotspot != null && endpoint.wifiChannel != null &&
-                    SettingsStore.fullScanChannel(hotspot.peer, ssid) == endpoint.wifiChannel,
+                preferFullScan = learnedScan || channelTrial?.fullScan == true,
+                channelTrial = channelTrial,
                 retryMissingAp = hotspot != null && headUnitProfile.id == HeadUnitProfiles.BMW_ID85.id,
                 successfulAp = if (preferSuccessfulAp) SettingsStore.carHotspotAp(hotspot?.peer, ssid) else null,
                 channelCurrent = { endpoints?.joinChannelChanged(endpoint) != true },
@@ -6055,10 +6104,18 @@ object HyperCarRepo {
             ensureCurrent()
             if (wifiJoiner !== joiner) throw CancellationException("网络租约已更换")
             if (credentialsSuperseded()) {
+                channelTrial?.let { wifiChannelHistory.finish(it, false, SystemClock.elapsedRealtime()) }
                 log("WIFI-BIND: attempt=$attempt handle=${effective?.networkHandle} phase=verify result=credentials_superseded")
                 wifiJoiner = null
                 joiner.release(keepConnected = false)
                 return null
+            }
+            channelTrial?.let { trial ->
+                val failedBoth = effective == null && joiner.channelFallbackFailed &&
+                    endpoints?.joinChannelChanged(endpoint) != true && !invitationPendingAfterScan && !associationPendingAfterScan
+                wifiChannelHistory.finish(trial, failedBoth, SystemClock.elapsedRealtime())?.let { misses ->
+                    log("WIFI-JOIN: attempt=$attempt channel_fallback_failed=$failedBoth consecutive_misses=$misses")
+                }
             }
             val capabilityCheck = effective?.let { runCatching { cm.getNetworkCapabilities(it) } }
             val capabilities = capabilityCheck?.getOrNull()
@@ -7505,6 +7562,8 @@ object HyperCarRepo {
         override fun onMediaKey(usage: Int) = prepareMediaKey(usage).invoke()
 
         override fun prepareMediaKey(usage: Int): () -> Unit {
+            val receipt = MusicBridge.keyReceipt()
+            val earlyResume = receipt.engine == 0L && CarMediaKeys.playbackKey(usage) && usage != 0xB1
             val attempt = connectionAttemptId
             val engine = RustCoreBridge.nativeVoiceKeyToken()
             val context = appContext()
@@ -7519,6 +7578,10 @@ object HyperCarRepo {
             val current = {
                 engine != 0L && sessionLive.get() && connectionAttemptId == attempt &&
                     RustCoreBridge.nativeVoiceKeyToken() == engine &&
+                    (!earlyResume || (android.os.SystemClock.elapsedRealtime() - receipt.timeMs in 0 until 1_000 &&
+                        io.github.hypercar.carui.CarCallPopup.epoch(includeWechat = false) == cellularEpoch &&
+                        io.github.hypercar.carui.WechatCalls.epoch === wechatEpoch &&
+                        io.github.hypercar.iap2.Iap2NowPlayingSource.liveTrack() == track)) &&
                     (!phone || android.os.SystemClock.elapsedRealtime() <= deadline) &&
                     (!(phone || scan) || io.github.hypercar.carui.CarCallPopup.epoch(includeWechat = false) == cellularEpoch) &&
                     (!(scan || call?.wechat == true) || io.github.hypercar.carui.WechatCalls.epoch === wechatEpoch) &&
@@ -7532,23 +7595,35 @@ object HyperCarRepo {
                 } else if (phone) {
                     if (call != null && callAction != null && context != null) call.dispatch(context, callAction, current)
                 } else if (context != null) {
-                    MusicBridge.onCarMediaKey(context, usage, current = current)
+                    MusicBridge.onCarMediaKey(context, usage, receipt = receipt, current = current)
                 }
             }
         }
 
         override fun onMicrophonePcm(owner: Long, token: Long, pcm: ByteArray, rate: Int, end: Boolean) {
             val attempt = connectionAttemptId
+            if (!sessionLive.get() || connectionAttemptId != attempt) return
+            if (owner != 0L && RustCoreBridge.nativeVoiceKeyToken() != owner) return
             appContext()?.let { context ->
-                io.github.hypercar.carui.CarSpeechValidation.receive(context, token, pcm, rate, end) {
-                    sessionLive.get() && connectionAttemptId == attempt && RustCoreBridge.nativeVoiceKeyToken() == owner
-                }
+                io.github.hypercar.voice.VoiceAssistantController.onCarMicrophonePcm(
+                    context = context,
+                    owner = owner,
+                    token = token,
+                    pcmBytes = pcm,
+                    rate = rate,
+                    end = end,
+                )
             }
         }
 
         override fun onVoiceAssistant() {
             val attempt = connectionAttemptId
-            if (sessionLive.get()) io.github.hypercar.carui.CarVoiceAssistant.wake {
+            if (!sessionLive.get()) return
+            if (SettingsStore.selfVoiceAssistantMode == "amap") {
+                appContext()?.let { io.github.hypercar.carui.MapController.wakeAmapVoice(it) }
+                return
+            }
+            io.github.hypercar.carui.CarVoiceAssistant.wake {
                 sessionLive.get() && connectionAttemptId == attempt
             }
         }

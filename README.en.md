@@ -4,15 +4,13 @@
 
 HyperCar connects an Android phone to a wireless CarPlay head unit or a Yadea instrument cluster. Use the HyperCar interface or project your phone’s built-in car interface, including Xiaomi CarWith, OPPO or realme Car+, and system CarLife+.
 
-[Download APK](https://github.com/fw867/hypercar/releases/latest) · [Wiki guide (Chinese)](https://github.com/fw867/hypercar/wiki) · [User and developer docs (Chinese)](docs/README.md) · [Validation results](docs/VALIDATION.md) · [Report an issue](https://github.com/fw867/hypercar/issues)
+[Website](https://hypercar.cc/) · [Download APK](https://github.com/fw867/hypercar/releases/latest) · [Wiki guide (Chinese)](https://github.com/fw867/hypercar/wiki) · [User and developer docs (Chinese)](docs/README.md) · [Validation results](docs/VALIDATION.md) · [Report an issue](https://github.com/fw867/hypercar/issues)
+
+![HyperCar home screen with the app dock on the left, map in the center and music controls on the right](docs/images/carui-home-redacted.png)
+
+HyperCar home screen (v0.1.0.699) · Map replaced for privacy · [More screenshots](#interface-examples)
 
 [Choose a source](#phone-requirements-and-projection-sources) · [Connect to CarPlay](#first-carplay-connection) · [Yadea setup](#yadea-instrument-cluster-projection) · [Cluster maps and HUD](#cluster-maps-and-hud) · [Calls and voice](#calls-and-voice)
-
-## Recent changes
-
-- [0.1.0.689](https://github.com/fw867/hypercar/releases/tag/v0.1.0.689) introduced the Liquid Glass design and experimental WeChat calls in the HyperCar interface. Recent releases also restored app projection in the music card and added Car+ cluster maps and a built-in ringtone.
-- **Dynamic frame rate** reduces repeated encoding when the HyperCar interface is idle and prioritizes fresh frames as you drag the map. [How frame rates work](#display-and-sound)
-- **Development build 0.1.0.690** adds a cluster map switch and Shizuku permission guidance. It improves Car+ turn updates after intersections, virtual display selection, and audio stutter diagnostics. The AlienRider M2PRO video workaround still needs an in-vehicle test. This guide covers the current source tree. Check the [release history](https://github.com/fw867/hypercar/releases) for features in a particular APK.
 
 ## Before you start
 
@@ -43,7 +41,7 @@ Choose a profile and target device under **Settings → My head unit**. The 16 b
 | **BMW ID6** | NBT Evo | Activates the session once audio and the main screen are ready. Can attempt one outbound connection if the paired target advertises iAP2. |
 | **Volkswagen** | VW4131 / VW4211, including reference units from the ID.7 and 2025 Passat | Keeps Bluetooth and head unit Wi-Fi active while waiting for the current CarPlay invitation. |
 | **Audi MIB3** | MMI 6318 / 9310 / 3315 | Supports mDNS discovery and late-arriving `0x4301` endpoints. |
-| **Audi HCP3** | A5L / E3 1.2 | Awaiting vehicle verification. By default, skips EA session requests and keeps Bluetooth audio after RFCOMM connects. Includes three test modes. |
+| **Audi HCP3** | A5L / E3 1.2, Porsche Macan Electric | A user reported a successful connection with a Galaxy S24+ and Macan Electric on 0.1.0.699. A5L verification is pending. By default, skips EA session requests and keeps Bluetooth audio after RFCOMM connects. Includes three test modes. |
 | **Mercedes-Benz** | MBUX (MB_D-PP / MB_E-P) | Keeps Bluetooth active and negotiates video and audio from the head unit's declared capabilities. |
 | **Citroën (generic)** | Based on the Versailles C5 X (Marelli) | Keeps Bluetooth active while waiting for the head unit to initiate CarPlay. |
 | **Citroën Visteon** | Crony 1.2 (`CITROEN_CAR`) | Waits for the head unit to initiate Bluetooth. On iAP2 v1, MFi authentication precedes identification. |
@@ -152,12 +150,8 @@ If HyperCar cannot verify the Amap window, it skips capture to avoid using the p
 
 ## Interface examples
 
-These examples show the HyperCar interface. Styling varies by version. A placeholder hides real locations, place names, and routes on the home map.
-
-![HyperCar interface home screen](docs/images/carui-home-redacted.png)
-
 <details>
-<summary>More interface examples</summary>
+<summary>View navigation and music settings, themes and the app launcher</summary>
 
 ![Navigation and music settings](docs/images/carui-settings.png)
 
