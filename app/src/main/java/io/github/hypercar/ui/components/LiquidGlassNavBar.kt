@@ -459,9 +459,9 @@ fun LiquidGlassNavBar(
                 } else {
                     Brush.verticalGradient(
                         listOf(
-                            Color.White.copy(alpha = 0.92f),
-                            Color(0xFF8CB6FA).copy(alpha = 0.38f + 0.24f * dragProgress),
-                            Color.White.copy(alpha = 0.84f),
+                            Color.White.copy(alpha = 0.98f),
+                            Color(0xFF76A9F5).copy(alpha = 0.76f + 0.18f * dragProgress),
+                            Color(0xFFE8F3FF).copy(alpha = 0.96f),
                         ),
                     )
                 }
@@ -532,6 +532,7 @@ private class NavShaders {
         lens.setFloatUniform("resolution", width, height)
         lens.setFloatUniform("darkMode", if (dark) 1f else 0f)
         lens.setFloatUniform("dragProgress", progress)
+        lens.setFloatUniform("lightTintAlpha", lensTintAlpha(dark = false, dragProgress = progress))
         return AndroidRenderEffect.createRuntimeShaderEffect(lens, "content").asComposeRenderEffect()
     }
 }
@@ -601,11 +602,19 @@ half4 main(float2 fragCoord) {
  * 静止时呈现克制的透明玻璃高光；拖动时增强凸透镜放大（1.14x）、
  * 边缘强弯折折射与棱镜色散，扫过图标与文字时呈现真实水滴折射感。
  */
+internal fun lensTintAlpha(dark: Boolean, dragProgress: Float): Float =
+    if (dark) {
+        0.18f + (0.10f - 0.18f) * dragProgress
+    } else {
+        0.42f + (0.30f - 0.42f) * dragProgress
+    }
+
 private const val LENS_LIQUID_GLASS_AGSL = """
 uniform shader content;
 uniform float2 resolution;
 uniform float darkMode;
 uniform float dragProgress;
+uniform float lightTintAlpha;
 
 float sdCapsule(float2 p, float2 halfSize, float radius) {
     float2 q = abs(p) - (halfSize - float2(radius));
@@ -646,9 +655,9 @@ half4 main(float2 fragCoord) {
     half3 color = half3(r, g, b);
 
     // 冰蓝 / 电光青液态玻璃内染色（拖动时更清透，突出玻璃水滴质感）
-    half3 tint = mix(half3(0.82, 0.90, 1.0), half3(0.04, 0.85, 1.0), half(darkMode));
+    half3 tint = mix(half3(0.45, 0.67, 1.0), half3(0.04, 0.85, 1.0), half(darkMode));
     half tintAlpha = mix(
-        mix(half(0.24), half(0.12), half(dragProgress)),
+        half(lightTintAlpha),
         mix(half(0.18), half(0.10), half(dragProgress)),
         half(darkMode)
     );
