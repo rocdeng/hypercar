@@ -212,7 +212,12 @@ object MapController {
             true
         }.getOrDefault(false)
         if (ok) {
-            HyperCarRepo.log("CARUI-VOICE: 导航已触发 provider=${provider.id} display=$targetDisplayId dest=${query.ifBlank { homeOrWork ?: "" }}")
+            val targetKind = when {
+                !homeOrWork.isNullOrBlank() -> homeOrWork
+                query.isNotBlank() -> "destination"
+                else -> "none"
+            }
+            HyperCarRepo.log("CARUI-VOICE: 导航已触发 provider=${provider.id} display=$targetDisplayId target=$targetKind")
             requestEnter()
         }
         return ok
@@ -459,7 +464,7 @@ object MapController {
             }
             mapOverlay = overlay
             observedOverlay = overlay
-            val id = MapPreview.showFullscreen(overlay.inputSurface, W, H, canStart = current)
+            val id = MapPreview.showFullscreen(overlay.inputSurface, W, H, canStart = current, gpuBridge = overlay.gpuBridge)
             attachedDisplay = id
             mapDisplayId = id
             pressedControl = null

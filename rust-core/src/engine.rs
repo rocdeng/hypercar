@@ -288,6 +288,12 @@ pub(crate) fn route_display_key(
     key: u32,
     local_key: impl FnOnce(u32),
 ) {
+    if let Some(phone) = crate::consumer_hid::carwith_phone_key(key) {
+        if let Some(hub) = hub.filter(|hub| !hub.is_system_source()) {
+            hub.handle_phone_key(phone);
+        }
+        return;
+    }
     if crate::consumer_hid::is_phone_key(key) {
         if let Some(hub) = hub.filter(|hub| !hub.is_system_source()) { hub.handle_phone_key(key); }
         else { local_key(key); }
@@ -305,6 +311,11 @@ fn phone_hid_reaches_local_call_control_and_retains_its_usage_page() {
         let mut received = None;
         route_display_key(None, key, |key| received = Some(key));
         assert_eq!(received, Some(key));
+    }
+    for key in [crate::consumer_hid::CARWITH_PHONE_HOOK, crate::consumer_hid::CARWITH_PHONE_DROP] {
+        let mut received = None;
+        route_display_key(None, key, |key| received = Some(key));
+        assert_eq!(received, None, "CarWith-only phone fallback must never invoke local call control");
     }
 }
 
@@ -726,7 +737,7 @@ pub async fn run_engine(
         bmw_capabilities: cfg.bmw_capabilities,
         microphone_probe,
         keep_alive_stats: cfg.keep_alive_stats,
-        request_receiver_stats: cfg.request_receiver_stats,
+        request_receiver_stats: cfg.request_receiver_stats || (cfg.head_unit_profile == "bmw_id85" && !cfg.desktop_receiver),
         bmw_box_bootstrap: cfg.bmw_box_bootstrap,
         skip_bluetooth_handoff: cfg.skip_bluetooth_handoff,
         cadillac_bluetooth_handoff: cfg.cadillac_bluetooth_handoff,
@@ -940,6 +951,9 @@ pub async fn run_engine(
         }
     }
     merge_auxiliary_teardown(&mut teardown, &remaining_auxiliary);
+    if shutdown.graceful() && cfg.head_unit_profile == "audi_mib3" {
+        airplay::release_resources_before_teardown(&close_control).await;
+    }
     airplay::finish_session(&close_control, &teardown, shutdown.graceful()).await;
     drop(outcome.event);
     Ok(())
@@ -4438,7 +4452,7 @@ mod main_audio_command_tests {
     fn carlife_microphone_config_gates_audio_and_source() {
         let parse = |extra: &str| {
             let json = format!(r#"{{"device_id":"AA:BB:CC:DD:EE:FF","car_ip":"127.0.0.1","airplay_port":7000,"width":1280,"height":720,"fps":30,"identity_path":"id",{extra}}}"#);
-            EngineConfig::from_json(&json).unwrap()
+            serde_json::from_str::<EngineConfig>(&json).unwrap()
         };
         assert!(parse(r#""carlife_source":true,"carwith_microphone":true"#).carlife_microphone_enabled());
         assert!(parse(r#""carlife_source":true,"system_carlife_source":true,"carwith_microphone":true"#).carlife_microphone_enabled());

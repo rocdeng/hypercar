@@ -525,6 +525,9 @@ async fn negotiate_connection(
         let previously_authenticated = saved_pin.as_ref().is_some_and(|pin|
             pin.mfi && Some(pin.key) == verified_receiver_key);
         crate::auth_setup::run_with_policy(&channel, previously_authenticated).await?;
+    } else if hyundai_ccnc_sap_enabled(&p.head_unit_profile, p.desktop_receiver, shared_secret.is_some()) {
+        emit_auth_log(&format!("HYUNDAI-CCNC: RTSP#{} /auth-setup before session SETUP", channel.trace_id()));
+        crate::auth_setup::run_with_policy(&channel, true).await?;
     }
     p.verify_screen_bootstrap(&channel, shared_secret.is_some()).await?;
 
@@ -765,7 +768,14 @@ async fn negotiate_connection(
         crate::modes::Modes::from_info_with_audio_policy(&info, p.enable_audio, false, true)
     } else { crate::modes::Modes::from_info(&info, p.enable_audio, box_bootstrap) };
     initial_modes.set_receiver_profile(&p.head_unit_profile);
-    initial_modes.prepare_m2pro_video(m2pro_handoff && p.screen_resource_lifecycle);
+    let m2pro_direct_handoff = m2pro_direct_handoff_allowed(
+        m2pro_handoff,
+        p.screen_resource_lifecycle,
+        &initial_modes,
+    );
+    initial_modes.prepare_m2pro_video(
+        m2pro_handoff && p.screen_resource_lifecycle && !m2pro_direct_handoff,
+    );
     let modes = Arc::new(Mutex::new(initial_modes));
     channel.bind_modes(modes.clone());
     if local_focus && disp_w > 0 && disp_h > 0 && root.get("enabledFeatures").and_then(Value::as_array)
@@ -926,7 +936,7 @@ async fn negotiate_connection(
         emit_log(&format!("CADILLAC: RTSP#{rtsp_id} handoff={cadillac_handoff} peer={} verified={} desktop={desktop} box={box_bootstrap}",
             p.cadillac_bluetooth_handoff, verified_receiver_key.is_some()));
     }
-    let (first_frame_written, handoff_first_frame) = if m2pro_handoff || cadillac_handoff {
+    let (first_frame_written, handoff_first_frame) = if (m2pro_handoff && !m2pro_direct_handoff) || cadillac_handoff {
         let (written, first_frame) = watch::channel(None);
         (Some(MainFrameSignal { modes: modes.clone(), written }), Some(first_frame))
     } else { (None, None) };
@@ -938,9 +948,9 @@ async fn negotiate_connection(
         commands:screen_ready, transport_failures:tokio::sync::watch::channel(None).0,
         bootstrap_event: if p.id9_screen_bootstrap { Some(event_for_bootstrap) } else { None },
         bootstrap_hids: if p.id9_screen_bootstrap { id9_hid_ids(&info, display_uuid.as_deref()) } else { Vec::new() },
-        activated:std::sync::atomic::AtomicBool::new(false), resource_state:tokio::sync::Mutex::new(Default::default()),
+        activated:std::sync::atomic::AtomicBool::new(false), mapped_touch_grant:std::sync::atomic::AtomicU64::new(0), resource_state:tokio::sync::Mutex::new(Default::default()),
         first_frame_written,
-        m2pro_first_request: m2pro_handoff.then(|| watch::channel(Default::default()).0),
+        m2pro_first_request: (m2pro_handoff && !m2pro_direct_handoff).then(|| watch::channel(Default::default()).0),
     });
     let cluster = crate::cluster_screen::Commands::new(&info, &root, screen_session.clone(), session_info.setup_accepted_at,
         session_info.bmw_map_context && !desktop, &mut keepalive.0);
@@ -1068,7 +1078,7 @@ async fn negotiate_connection(
         }
         if m2pro_handoff {
             let screen = modes.lock().diagnostics();
-            emit_log(&format!("M2PRO: control=RTSP#{rtsp_id} startup screen {screen}"));
+            emit_log(&format!("M2PRO: control=RTSP#{rtsp_id} startup screen {screen} direct_handoff={m2pro_direct_handoff}"));
         }
     }
     if let Some(first_frame) = handoff_first_frame {
@@ -1091,15 +1101,27 @@ async fn negotiate_connection(
 
     // On MGU the iPhone publishes the initial screen owner before asking the receiver
     // to retire Bluetooth. The receiver may retain the screen and may initiate iAP only later.
-    let handoff = mgu_handoff.then(|| async {
-        emit_log(&format!("HANDOFF: MGU initial screen decision complete; {}; wifi_phase={} {}",
-            modes.lock().diagnostics(), crate::wifi_iap2::phase(wifi_iap_id), crate::wifi_iap2::ingress_summary(wifi_iap_id)));
+    // #388: verified M2PRO with an initially locked screen (2/2 NEVER/NEVER) skips prebuilt
+    // type 110 and retires Bluetooth once right after the initial screen decision so Untake
+    // opens a single clean type 110 with zero TEARDOWN.
+    let handoff = (mgu_handoff || m2pro_direct_handoff).then(|| async {
         let event = event_channel.clone();
-        start_mgu_handoff(&mut keepalive.0, channel.clone(), p.device_id.clone(),
-            screen_session.shutdown.clone(), move |write| {
-                event.while_event_open(|| crate::wifi_iap2::while_rtsp_live(wifi_iap_id, write)).flatten()
-            }).await?;
-        if !crate::wifi_iap2::is_active(wifi_iap_id) { return Err("MGU handoff session expired".into()); }
+        let current = move |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+            event.while_event_open(|| crate::wifi_iap2::while_rtsp_live(wifi_iap_id, write)).flatten()
+        };
+        if mgu_handoff {
+            emit_log(&format!("HANDOFF: MGU initial screen decision complete; {}; wifi_phase={} {}",
+                modes.lock().diagnostics(), crate::wifi_iap2::phase(wifi_iap_id), crate::wifi_iap2::ingress_summary(wifi_iap_id)));
+            start_mgu_handoff(&mut keepalive.0, channel.clone(), p.device_id.clone(),
+                screen_session.shutdown.clone(), current).await?;
+            if !crate::wifi_iap2::is_active(wifi_iap_id) { return Err("MGU handoff session expired".into()); }
+        } else {
+            emit_log(&format!("M2PRO: RTSP#{rtsp_id} direct handoff starting after initial screen decision (no prebuilt type 110); {}",
+                modes.lock().diagnostics()));
+            start_m2pro_direct_handoff(&mut keepalive.0, channel.clone(), p.device_id.clone(),
+                screen_session.shutdown.clone(), current).await?;
+            if !crate::wifi_iap2::is_active(wifi_iap_id) { return Err("M2PRO direct handoff session expired".into()); }
+        }
         Ok(())
     });
     let retry_screen = activate_screen_before_handoff(&screen_session, &modes, handoff, mbux_media_compat, recovering).await?;
@@ -1322,6 +1344,14 @@ fn should_request_bluetooth_handoff(box_bootstrap: bool, desktop_receiver: bool,
 
 fn is_m2pro_airplay_model(model: &str) -> bool {
     model.eq_ignore_ascii_case("Angle") || model.eq_ignore_ascii_case("M2PRO")
+}
+
+fn m2pro_direct_handoff_allowed(
+    m2pro_handoff: bool,
+    screen_resource_lifecycle: bool,
+    modes: &crate::modes::Modes,
+) -> bool {
+    m2pro_handoff && screen_resource_lifecycle && modes.m2pro_locked_initial_screen()
 }
 
 fn is_denso_outback(info: &Value, bluetooth_confirmed: bool) -> bool {
@@ -1576,6 +1606,35 @@ pub(crate) async fn start_mgu_handoff(
     Ok(())
 }
 
+pub(crate) async fn start_m2pro_direct_handoff(
+    tasks: &mut Vec<tokio::task::JoinHandle<()>>, control: Arc<RtspChannel>, device: String,
+    shutdown: Arc<crate::shutdown::EngineShutdown>,
+    current: impl Fn(&mut dyn FnMut() -> std::io::Result<usize>) -> Option<std::io::Result<usize>> + Send + Sync + 'static,
+) -> Result<(), String> {
+    let id = control.trace_id();
+    let started = std::time::Instant::now();
+    let (written, flushed) = tokio::sync::oneshot::channel();
+    tasks.push(crate::callback_context::spawn(async move {
+        let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+            shutdown.while_running(|| control.while_session_live(|| current(write))).flatten().flatten()
+        };
+        match control.bluetooth_handoff(&disable_bluetooth_body(&device), Some(written), Some(&check)).await {
+            Ok(reply) => {
+                let business = bplist::parse_rtsp(&reply.body).ok().and_then(|v| v.get("status").and_then(Value::as_int));
+                emit_log(&format!("M2PRO: RTSP#{id} direct disableBluetooth reply rtsp_status={} business_status={business:?} elapsed_ms={}",
+                    reply.status(), started.elapsed().as_millis()));
+            }
+            Err(crate::rtsp::RequestError::Withdrawn) => emit_log(&format!("M2PRO: RTSP#{id} direct disableBluetooth withdrawn before write elapsed_ms={}",
+                started.elapsed().as_millis())),
+            Err(error) => emit_log(&format!("M2PRO: RTSP#{id} direct disableBluetooth failed elapsed_ms={}: {error}; no resend",
+                started.elapsed().as_millis())),
+        }
+    }));
+    flushed.await.map_err(|_| "M2PRO direct disableBluetooth cancelled or write failed".to_string())?;
+    emit_log(&format!("M2PRO: RTSP#{id} direct disableBluetooth written elapsed_ms={}", started.elapsed().as_millis()));
+    Ok(())
+}
+
 fn disable_bluetooth_body(device: &str) -> Vec<u8> {
     bplist::encode(&Value::dict(vec![
         ("type", Value::str("disableBluetooth")),
@@ -1589,6 +1648,66 @@ const SESSION_CLOSE_BUDGET_MS: u64 = 1_500;
 const CONTROL_CLOSE_BUDGET_MS: u64 = 200;
 pub(crate) const GRACEFUL_RTSP_CLOSE_BUDGET_MS: u64 = BUFFERED_CLOSE_WAIT_MS
     + STREAM_CLOSE_BUDGET_MS + SESSION_CLOSE_BUDGET_MS + CONTROL_CLOSE_BUDGET_MS;
+
+const AUDI_RELEASE_MODES_BUDGET_MS: u64 = 300;
+
+/// On Audi MIB3, return screen and audio ownership to the head unit before stream/session
+/// TEARDOWN so MMI cleanly exits the CarPlay view instead of lingering on a black screen.
+pub(crate) async fn release_resources_before_teardown(control: &RtspChannel) {
+    if control.is_closed() {
+        return;
+    }
+    let body = bplist::encode(&Value::dict(vec![
+        ("type", Value::str("modesChanged")),
+        ("params", Value::dict(vec![
+            ("resources", Value::array(vec![
+                Value::dict(vec![
+                    ("resourceID", Value::int(1)),
+                    ("entity", Value::int(2)),
+                    ("permanentEntity", Value::int(2)),
+                ]),
+                Value::dict(vec![
+                    ("resourceID", Value::int(2)),
+                    ("entity", Value::int(2)),
+                    ("permanentEntity", Value::int(2)),
+                ]),
+            ])),
+            ("appStates", Value::array(vec![
+                Value::dict(vec![
+                    ("appStateID", Value::int(1)),
+                    ("entity", Value::int(0)),
+                    ("speechMode", Value::int(-1)),
+                ]),
+                Value::dict(vec![
+                    ("appStateID", Value::int(2)),
+                    ("entity", Value::int(0)),
+                ]),
+                Value::dict(vec![
+                    ("appStateID", Value::int(3)),
+                    ("entity", Value::int(0)),
+                ]),
+            ])),
+        ])),
+    ]));
+    let started = tokio::time::Instant::now();
+    match control.request(
+        "POST",
+        "/command",
+        &body,
+        "application/x-apple-binary-plist",
+        &[],
+        Duration::from_millis(AUDI_RELEASE_MODES_BUDGET_MS),
+    ).await {
+        Ok(reply) => emit_log(&format!(
+            "SESSION-CLOSE: audi_mib3 release modesChanged status={} CSeq={:?} elapsed_ms={}",
+            reply.status(), reply.cseq(), started.elapsed().as_millis()
+        )),
+        Err(error) => emit_log(&format!(
+            "SESSION-CLOSE: audi_mib3 release modesChanged failed elapsed_ms={}: {error}",
+            started.elapsed().as_millis()
+        )),
+    }
+}
 
 /// Retire active resources while control is writable. Reserve a separate deadline for the
 /// session request even when a receiver ignores all stream releases.
@@ -2802,6 +2921,88 @@ mod shutdown_tests {
         drop(writer);
         assert!(!request.await.unwrap());
         assert!(tokio::time::timeout(Duration::from_millis(40), peer.read(&mut [0])).await.is_err());
+    }
+    #[test]
+    fn m2pro_direct_handoff_is_scoped_to_verified_locked_m2pro() {
+        let locked = crate::modes::Modes::from_info(&Value::dict(vec![("modes", Value::dict(vec![
+            ("resources", Value::array(vec![Value::dict(vec![
+                ("resourceID", Value::int(1)), ("transferType", Value::int(1)),
+                ("takeConstraint", Value::int(1000)), ("borrowConstraint", Value::int(1000)),
+            ])])),
+        ]))]), false, true);
+        assert!(locked.m2pro_locked_initial_screen());
+        assert!(m2pro_direct_handoff_allowed(true, true, &locked));
+        assert!(!m2pro_direct_handoff_allowed(false, true, &locked));
+        assert!(!m2pro_direct_handoff_allowed(true, false, &locked));
+
+        let takeable = crate::modes::Modes::from_info(&Value::dict(vec![("modes", Value::dict(vec![
+            ("resources", Value::array(vec![Value::dict(vec![
+                ("resourceID", Value::int(1)), ("transferType", Value::int(1)),
+                ("takeConstraint", Value::int(100)), ("borrowConstraint", Value::int(1000)),
+            ])])),
+        ]))]), false, true);
+        assert!(!takeable.m2pro_locked_initial_screen());
+        assert!(!m2pro_direct_handoff_allowed(true, true, &takeable));
+
+        let phone_owned = crate::modes::Modes::initial();
+        assert!(!phone_owned.m2pro_locked_initial_screen());
+        assert!(!m2pro_direct_handoff_allowed(true, true, &phone_owned));
+    }
+    #[tokio::test]
+    async fn m2pro_direct_handoff_writes_once_without_waiting_for_reply_and_withdraws_if_stale() {
+        for status in [200u16, 503] {
+            let (control, mut peer) = pair().await;
+            let shutdown = Arc::new(crate::shutdown::EngineShutdown::new());
+            let mut tasks = Vec::new();
+            let startup = tokio::time::timeout(
+                Duration::from_secs(1),
+                start_m2pro_direct_handoff(&mut tasks, control.clone(), "m2pro-phone".into(), shutdown, |write| Some(write())),
+            ).await.expect("direct handoff must return once flushed, before receiver replies");
+            assert!(startup.is_ok(), "{startup:?}");
+            let request = read_request(&mut peer).await;
+            assert_eq!(request.first_line, "POST /command RTSP/1.0");
+            let body = bplist::parse(&request.body).unwrap();
+            assert_eq!(body.get("type").and_then(Value::as_str), Some("disableBluetooth"));
+            assert_eq!(body.get("params").unwrap().get("deviceID").and_then(Value::as_str), Some("m2pro-phone"));
+            let reply_wire = format!("RTSP/1.0 {status} Result\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n", request.cseq().unwrap());
+            peer.write_all(reply_wire.as_bytes()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), tasks.pop().unwrap()).await.unwrap().unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(50), peer.read(&mut [0])).await.is_err(),
+                "rejected or accepted direct disableBluetooth must never resend");
+        }
+
+        #[derive(Debug)]
+        enum Retire { Shutdown, Control, Event, Iap }
+        for retire in [Retire::Shutdown, Retire::Control, Retire::Event, Retire::Iap] {
+            let (control, mut peer) = pair().await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (_event_peer, _) = listener.accept().await.unwrap();
+            let (read, write) = socket.into_split();
+            let (event, _inbound) = control.spawn_event(read, write, None, Arc::new(|_, _| {}));
+            let shutdown = Arc::new(crate::shutdown::EngineShutdown::new());
+            let iap_live = Arc::new(Mutex::new(true));
+            let current_event = event.clone();
+            let current_iap = iap_live.clone();
+            let writer = control.hold_writer_for_test().await;
+            let mut tasks = Vec::new();
+            let mut startup = Box::pin(start_m2pro_direct_handoff(&mut tasks, control.clone(), "m2pro-phone".into(),
+                shutdown.clone(), move |write| {
+                    current_event.while_event_open(|| (*current_iap.lock()).then(write)).flatten()
+                }));
+            assert!(tokio::time::timeout(Duration::from_millis(30), &mut startup).await.is_err());
+            match retire {
+                Retire::Shutdown => shutdown.request(false),
+                Retire::Control => control.record_feedback_failure(),
+                Retire::Event => event.close(),
+                Retire::Iap => *iap_live.lock() = false,
+            }
+            drop(writer);
+            assert!(startup.await.is_err(), "direct handoff completed after {retire:?}");
+            assert!(tokio::time::timeout(Duration::from_millis(30), peer.read(&mut [0])).await.is_err(),
+                "control received data after {retire:?}");
+            tasks.pop().unwrap().await.unwrap();
+        }
     }
     #[test]
     fn m2pro_wifi_reconnect_requires_the_same_airplay_identity_and_saved_key() {
@@ -5688,6 +5889,16 @@ fn every_profile_proposes_hevc_only_when_effective_preference_allows_it() {
 }
 
 #[test]
+fn hyundai_ccnc_sap_gate_is_scoped_to_encrypted_non_desktop_profile() {
+    assert!(hyundai_ccnc_sap_enabled("hyundai_ccnc", false, true));
+    assert!(!hyundai_ccnc_sap_enabled("hyundai_ccnc", false, false));
+    assert!(!hyundai_ccnc_sap_enabled("hyundai_ccnc", true, true));
+    for other in ["bmw_id85", "generic", "mercedes_mbux", "gm_cadillac", "honda_hft1"] {
+        assert!(!hyundai_ccnc_sap_enabled(other, false, true), "{other}");
+    }
+}
+
+#[test]
 fn bmw_capabilities_match_implemented_paths_and_hevc_is_opt_in() {
     let features = video_session_features(false, false, false, true, false);
     for absent in ["hevc", "mainBuffered", "sessionManagement", "logTransfer", "vehicleStateProtocol", "altScreen"] {
@@ -5772,6 +5983,12 @@ fn use_box_bootstrap(requested: bool, info: &Value) -> bool {
         let value = info.get(key).and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
         value.contains("winplay") || value.contains("diplay")
     })
+}
+
+/// Issue #401: Hyundai Mobis ccNC (AirTunes/450.14.3) experimental MFi SAP exchange.
+/// Strictly scoped to `hyundai_ccnc` on non-desktop encrypted sessions.
+fn hyundai_ccnc_sap_enabled(head_unit_profile: &str, desktop_receiver: bool, encrypted: bool) -> bool {
+    head_unit_profile == "hyundai_ccnc" && !desktop_receiver && encrypted
 }
 
 async fn activate_session(channel: &Arc<RtspChannel>, declaration: &[u8], pipeline: &Arc<Mutex<crate::pipeline::Pipeline>>) -> Result<(), String> {
@@ -7008,8 +7225,9 @@ pub(crate) async fn negotiate_realtime_audio(
         emit_log(&format!("AUDIO-RTCP: RTSP#{} type={} streamConnectionID={conn_id} SETUP advertisedControlPort={port}", channel.trace_id(), codec.stream_type()));
     }
     emit_log(&format!("AUDIO: SETUP {codec:?} {}Hz stereo SPF{} desktop={desktop} latencyMs={latency_ms}", codec.rate(), codec.spf()));
-    // The BMW box uses its session URI for both sides of a stream replacement.
-    let use_session_uri = replacing && uses_bmw_box_aac_restart(p, desktop);
+    // The BMW box uses its session URI for type 102 initial SETUP and stream replacement.
+    let use_session_uri = (replacing && uses_bmw_box_aac_restart(p, desktop))
+        || (codec.stream_type() == 102 && !desktop && p.head_unit_profile == "bmw_id85");
     let legacy_uri;
     let audio_uri = match channel.absolute_session_uri().filter(|_| use_session_uri) {
         Some(uri) => uri,
@@ -7185,7 +7403,8 @@ pub(crate) async fn negotiate_realtime_audio(
         out.scheduled_main_clock = p.head_unit_profile == "bmw_id85";
         out.realtime_flush_enabled = out.scheduled_main_clock && !p.desktop_receiver &&
             p.request_receiver_stats && codec.stream_type() == 102;
-        if p.head_unit_profile == "bmw_id6" && !desktop && crate::nbt::matches(info) {
+        if !desktop && ((p.head_unit_profile == "bmw_id6" && crate::nbt::matches(info))
+            || p.head_unit_profile == "bmw_id85") {
             out.enable_nbt_media_resume();
         }
         if p.head_unit_profile == "bmw_id9" {
@@ -7570,6 +7789,11 @@ fn spawn_event_dispatcher(
                     if owned {
                         if let Some(url) = crate::receiver_ui::destination(&command) {
                             crate::emit_receiver_ui(cmd_type, serde_json::json!({"url": url}));
+                            if url == "mobilephone:" {
+                                let _ = key_tx.send(crate::media_key::QueuedKey::from(
+                                    crate::consumer_hid::CARWITH_PHONE_HOOK,
+                                ).at(msg.received_at));
+                            }
                         }
                     }
                     mode_feedback.schedule(ModeFeedback::RequestUi(msg.received_at));
@@ -7666,7 +7890,12 @@ fn spawn_event_dispatcher(
                         // touch returned. HID buttons and late gestures are not evidence.
                         let mapped = touch_logged != before;
                         let first_mapped = mapped && owned && last_mapped_grant != Some(touch_grant);
-                        if first_mapped { last_mapped_grant = Some(touch_grant); }
+                        if first_mapped {
+                            last_mapped_grant = Some(touch_grant);
+                            if let Some(session) = &screen_lifecycle {
+                                session.observe_mapped_touch(touch_grant);
+                            }
+                        }
                         if first_mapped || touch_trace.is_some() {
                             last_touch_trace = Some(at);
                             crate::emit_hid_log(&format!("MEDIA-TIMELINE: {at} hid_touch_in RTSP#{} bytes={} mapped={mapped} screenGrant={touch_grant} firstMapped={first_mapped} current={owned}",
@@ -7801,7 +8030,7 @@ fn spawn_mode_feedback(
             if let Some(session) = screen_lifecycle.as_ref() {
                 let result = tokio::select! {
                     _ = stop.notified() => return,
-                    result = session.reconcile_resource(&modes, audio_return) => result,
+                    result = session.reconcile_resource_with_ui(&modes, audio_return, feedback.request_ui_at) => result,
                 };
                 if let Err(error) = result {
                     session.params.pipeline.lock().video_stream="FAILED".into();

@@ -1,5 +1,5 @@
 //! Video stream creation and pump control, shared by default and resource-driven sessions.
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
 use parking_lot::Mutex;
 use tokio::sync::{mpsc,oneshot,watch};
 use crate::{airplay::{self,AirplayParams,SocketProvider},bplist::{self,Value},rtsp::RtspChannel,screen::{ScreenSender,ScreenCipher}};
@@ -57,6 +57,7 @@ pub struct ScreenSession {
     pub bootstrap_event: Option<Arc<RtspChannel>>,
     pub bootstrap_hids: Vec<Value>,
     pub activated: AtomicBool,
+    pub(crate) mapped_touch_grant: AtomicU64,
     pub(crate) transport_failures: tokio::sync::watch::Sender<Option<GrantedTransport>>,
     pub(crate) resource_state: tokio::sync::Mutex<crate::screen_resource::ResourceStream>,
     pub(crate) first_frame_written: Option<MainFrameSignal>,
@@ -66,6 +67,14 @@ pub struct ScreenSession {
 impl ScreenSession {
     pub(crate) fn session_is_live(&self) -> bool {
         !self.shutdown.requested() && self.control.session_is_live()
+    }
+
+    pub(crate) fn observe_mapped_touch(&self, grant: u64) {
+        self.mapped_touch_grant.store(grant.saturating_add(1), Ordering::Release);
+    }
+
+    pub(crate) fn has_mapped_touch(&self, grant: u64) -> bool {
+        self.mapped_touch_grant.load(Ordering::Acquire) == grant.saturating_add(1)
     }
 
     pub(crate) fn with_current_main_frame<T>(&self, frame: GrantedTransport, write: impl FnOnce() -> T) -> Option<T> {
@@ -123,8 +132,9 @@ impl ScreenSession {
         let (_,write)=socket.into_split();
         let (w,h)=*self.params.encoder_size.lock();
         let mut sender=ScreenSender::new(write,cipher,w,h,self.keep_stats);
-        // #340: the Box shares ID9 bootstrap, but only its type 110 repeats SPS/PPS.
-        sender.repeat_h264_parameter_sets = self.params.is_wireless_box();
+        // #367: CarPlayBox firmware (CarLifeProxy 0x5bd6c) only posts
+        // EVENT_ARIPLAY_SWITCH_DISPLAY (enabling touch & forceKeyFrame) when the
+        // first Annex-B NAL of OP_FRAME is IDR (type 5). Keep standard avcC + bare IDR.
         sender.set_receiver_size(self.display);
         sender.set_hevc_allowed(self.hevc_allowed);
         sender.attach_diagnostics(self.params.pipeline.clone(),conn_id as u64);

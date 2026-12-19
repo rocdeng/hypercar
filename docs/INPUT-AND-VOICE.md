@@ -34,7 +34,9 @@ AirPlay HID 解码、触摸映射和按键派发诊断共用有界异步日志�
 
 支持播放、暂停、播放/暂停、上一曲、下一曲、停止，以及按住连续快进/快退。快进/快退按本轮来源聚合按下和释放，每 250 ms 向原播放器发送重复按键。播放器只支持定位时，每步移动 5 秒。松开、HID 注册失效、断连、切歌或切换播放器后结束旧按键。Rust 接收任务随引擎关闭取消，经 JNI 进入 MusicBridge 主线程，优先派发到所选 MediaController；不存在、拒绝或异常时回退 Android 系统活跃媒体会话。CarWith 和自绘 UI 共用，不要求音乐卡片可见。
 
-方向盘合并键 `0xCD` 按当前 MediaController 的实时状态处理。播放中且支持暂停时调用 `pause()`，暂停或停止且支持播放时调用 `play()`。状态不明或只支持切换时保留 Android 合并按键。独立播放 `0xB0`、`0xB9` 和暂停 `0xB1` 不随状态反转；仅当接收端已解析的 AirPlay HID 描述符从未声明 `0xCD` 时，来自描述符的 `0xB1`（内部标记 `0x400b1`）会在所选播放器明确处于 `STATE_PAUSED` 且支持 `ACTION_PLAY` 时兜底调用 `play()`，播放中及未知/停止状态仍保持暂停键原语义。同一引擎和播放器在 180 ms 内经 AirPlay、蓝牙或 Wi-Fi iAP2 重复上报的合并键只派发一次，同一通道再次按下仍生效。
+方向盘合并键 `0xCD`（及 iAP2 MediaPlaybackRemote 描述符显式声明的静音键 `0xE2`，如宝马 ID8.5 `CinemoHIDComponent` 中控音量旋钮按压）按当前 MediaController 的实时状态处理。播放中且支持暂停时调用 `pause()`，暂停或停止且支持播放时调用 `play()`。状态不明或只支持切换时保留 Android 合并按键。独立播放 `0xB0`、`0xB9` 和暂停 `0xB1` 不随状态反转；仅当接收端已解析的 AirPlay 或 iAP2 HID 描述符从未声明 `0xCD` 时，来自描述符的 `0xB1`（内部标记 `0x400b1`）会在所选播放器明确处于 `STATE_PAUSED` 且支持 `ACTION_PLAY` 时兜底调用 `play()`（仅支持 `ACTION_PLAY_PAUSE` 时派发合并键），播放中及未知/停止状态仍保持暂停键原语义；若当前无已选 MediaController（例如通知监听未绑定）需回退系统会话，则改派发 `KEYCODE_MEDIA_PLAY_PAUSE`，避免无监听时只能暂停无法恢复。同一引擎和播放器在 180 ms 内经 AirPlay、蓝牙或 Wi-Fi iAP2 重复上报的合并键只派发一次，同一通道再次按下仍生效。
+
+CarWith 模式下，车机经 AirPlay 发送 `requestUI("mobilephone:")` 时额外向 CarWith CTRL 通道投递电话键（`KEYCODE_TEL=2`），使无 Telephony HID 的车机（如宝马 ID8.5）在空闲态按电话键可拉起 CarWith 拨号界面；车机经 Wi-Fi iAP2 发送 `AcceptCall`（`0x415B`）或 `EndCall`（`0x415C`）时优先由 `Iap2InCallService` 执行，若未绑定或无权限则回退转发 CarWith 电话/挂断键（或当前通知通话弹窗操作）。
 
 AirPlay 的播放请求可能先于 RECORD 对应的连接回调到达。仅已选播放器处于暂停状态时，允许暂存最后一次恢复请求，最长 1 秒。暂存请求在按键入队时绑定播放器，按默认、首选、上次播放的顺序核对目标包名，原会话拒绝时不转发给系统播放器。新媒体键、断线、播放器或曲目变化、通话切换、引擎过期都会阻止旧请求生效。排查时对照 `MEDIA-KEY` 的来源、原始 usage、resolved、派发前状态和一秒后的回调状态。
 
@@ -86,7 +88,7 @@ CarWith VR 回复音频通过 0x50002 初始化、0x50003 传送 PCM16、0x50004
 |---|---|---|
 | CarWith | 既有加密 CTRL 通道，0x68008，protobuf field1=0x21 VR_START | 启用投屏音频时声明 VOICE_MIC=0，由 CarWith 按识别状态和自身设置选择录音源 |
 | 系统 CarLife+ | 明文模式使用 CMD 0x68008，加密模式使用 CTRL 硬键 | 4.1 加密模式启用投屏音频时后台自动开启车机麦（type107/type100 低延迟语音）；明文 3.0/3.2 继续使用手机麦克风 |
-| 自绘 UI | 手机麦克风模式经 Shizuku 触发系统 KEYCODE_VOICE_ASSIST=219；内置车机语音模式由方向盘语音键或 Dock 语音按钮触发 | 手机麦克风模式使用手机麦；内置模式优先使用车机麦（不支持或 0 包时自动回退手机麦），经统一 OpenAI 兼容云端识别 + 本地车载意图路由 + 云端大模型，并通过系统 TTS 经 type100 低延迟语音通道播报 |
+| 自绘 UI | 手机麦克风模式经 Shizuku 触发系统 KEYCODE_VOICE_ASSIST=219；内置车机语音模式由方向盘语音键或 Dock 语音按钮触发 | 手机麦克风模式使用手机麦；内置模式优先使用车机麦（不支持或 0 包时自动回退手机麦），经统一 OpenAI 兼容云端识别 + 本地车载意图路由 + 云端大模型，并通过系统 TTS 经 type100 低延迟语音通道播报。云端语音诊断日志仅保留接口类型、HTTP 状态码与耗时，不记录转写原文、导航目的地或响应正文 |
 
 CarWith 保留 CONTENT_ENCRYPTION=1，配置项总数为2。语音命令两秒过期、重连清空，和触摸共用串行加密写入。自绘请求执行前检查当前连接标识；CarWith 失败不改为唤醒另一个助手。
 
