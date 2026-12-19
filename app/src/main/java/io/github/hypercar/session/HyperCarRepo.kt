@@ -3841,6 +3841,13 @@ object HyperCarRepo {
                 var pickedAcl: AclDiscoverabilityEdge? = null
                 val discoveryTarget = SettingsStore.targetCarMac
                 val discoveryProfile = headUnitProfile.id
+                val pairedReconnect = runCatching {
+                    val bonded = android.bluetooth.BluetoothAdapter.getDefaultAdapter()
+                        ?.bondedDevices.orEmpty().map { it.address }
+                    ReconnectDiscoverability.pairedReconnectWithoutDiscoverability(
+                        discoveryTarget, SettingsStore.pairedCars, bonded,
+                    )
+                }.getOrDefault(false)
                 val discoveryListenerReady = coordinator.discoveryListenerCheck {
                     ctrlDiscoveryTrace.enqueue("BT-DISCOVERY: attempt=$discoveryAttempt $it")
                 }
@@ -3908,27 +3915,29 @@ object HyperCarRepo {
                 }
                 fun confirmWithoutShell() = firstPairingOffer() || shellAclOfferReady() ||
                     preparedConfirmationOffer() != null
-                launch {
-                    ReconnectDiscoverability.offerInvitationWindow(
-                        attempt = discoveryAttempt,
-                        current = ::discoveryOfferCurrent,
-                        waiting = {
-                            manualOfferWaiting() || bmwDiscoveryRecovery && !suppressManualWindow && awaitingCarInvitation ||
-                                shellAclOfferReady() || preparedConfirmationOffer() != null ||
-                                bmwDiscoveryRecovery && urgentDiscoveryOffer() != null
-                        },
-                        prepared = {
-                            !advertiser.hasUnresolvedOrPublishedInvite && (confirmWithoutShell() ||
-                                bmwDiscoveryRecovery && (urgentDiscoveryOffer() != null ||
-                                    mayOfferDiscovery.get() && discoveryListenerReady() && !suppressManualWindow &&
-                                    (preparationKey() != null || networkKey() != null && advertiser.isAdvertising)))
-                        },
-                        log = ::log,
-                        urgent = ::urgentDiscoveryOffer,
-                        manualConfirmation = ::confirmWithoutShell,
-                        bmwReconnectRecovery = bmwDiscoveryRecovery,
-                        opportunity = ::preparedConfirmationOffer,
-                    )
+                if (!pairedReconnect) {
+                    launch {
+                        ReconnectDiscoverability.offerInvitationWindow(
+                            attempt = discoveryAttempt,
+                            current = ::discoveryOfferCurrent,
+                            waiting = {
+                                manualOfferWaiting() || bmwDiscoveryRecovery && !suppressManualWindow && awaitingCarInvitation ||
+                                    shellAclOfferReady() || preparedConfirmationOffer() != null ||
+                                    bmwDiscoveryRecovery && urgentDiscoveryOffer() != null
+                            },
+                            prepared = {
+                                !advertiser.hasUnresolvedOrPublishedInvite && (confirmWithoutShell() ||
+                                    bmwDiscoveryRecovery && (urgentDiscoveryOffer() != null ||
+                                        mayOfferDiscovery.get() && discoveryListenerReady() && !suppressManualWindow &&
+                                        (preparationKey() != null || networkKey() != null && advertiser.isAdvertising)))
+                            },
+                            log = ::log,
+                            urgent = ::urgentDiscoveryOffer,
+                            manualConfirmation = ::confirmWithoutShell,
+                            bmwReconnectRecovery = bmwDiscoveryRecovery,
+                            opportunity = ::preparedConfirmationOffer,
+                        )
+                    }
                 }
                 try { ReconnectDiscoverability.watch(context,
                     attempt = discoveryAttempt,
@@ -3943,6 +3952,7 @@ object HyperCarRepo {
                     onShellAclForegroundUnavailable = { shellAclOffer.set(pickedAcl) },
                     onPreparedForegroundUnavailable = { preparedConfirmation.set(it) },
                     bmwReconnectRecovery = bmwDiscoveryRecovery,
+                    pairedReconnect = pairedReconnect,
                     onRenewalFailed = { fromAcl, windowStillCurrent ->
                         val renewalEdge = if (fromAcl) pickedAcl else null
                         val renewalUrgency = renewalEdge ?: Any()
